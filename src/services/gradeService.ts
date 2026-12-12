@@ -1,9 +1,18 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { Grade, Profile } from '../types';
 
 export const gradeService = {
   async getGrades(callerProfile: Profile | null): Promise<Grade[]> {
+    if (isFirebaseAuthenticated()) {
+      const fbGrades = await firestoreService.getGrades();
+      if (fbGrades && fbGrades.length > 0) {
+        return fbGrades;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -33,6 +42,13 @@ export const gradeService = {
     payload: { name: string; level?: string | null },
     callerProfile: Profile | null
   ): Promise<Grade> {
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.saveGrade(
+        { id: crypto.randomUUID(), name: payload.name.trim(), level: payload.level || undefined },
+        true
+      );
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -58,6 +74,13 @@ export const gradeService = {
     updates: { name?: string; level?: string | null },
     callerProfile: Profile | null
   ): Promise<Grade> {
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.saveGrade(
+        { id, name: updates.name?.trim() || 'Khối', level: updates.level || undefined },
+        false
+      );
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -82,6 +105,11 @@ export const gradeService = {
   },
 
   async deleteGrade(id: string, callerProfile: Profile | null): Promise<void> {
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.deleteGrade(id);
+      return;
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {

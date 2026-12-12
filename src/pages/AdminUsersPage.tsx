@@ -6,6 +6,8 @@ import { subjectService } from '../services/subjectService';
 import { auditLogService } from '../services/auditLogService';
 import { realtimeService } from '../services/realtimeService';
 import { ensureSupabaseConfigLoaded } from '../lib/supabase/client';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { useToast } from '../hooks/useToast';
 import { UserAvatar } from '../components/UserAvatar';
 import { ConfirmationDialog } from '../components/ConfirmationDialog';
@@ -111,6 +113,7 @@ export function AdminUsersPage() {
   // Delete User state (Admin only)
   const [deletingUser, setDeletingUser] = useState<Profile | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
+  const [isSyncingAccounts, setIsSyncingAccounts] = useState(false);
 
   // Form states for Edit / Create
   const [formData, setFormData] = useState({
@@ -529,6 +532,25 @@ export function AdminUsersPage() {
     setSelectedStatus('all');
   };
 
+  const handleSyncLegacyAccounts = async () => {
+    if (!isFirebaseAuthenticated()) {
+      toast.info('Vui lòng đăng nhập bằng Google để đồng bộ toàn bộ tài khoản vào hệ thống Firebase.');
+      return;
+    }
+    setIsSyncingAccounts(true);
+    try {
+      const result = await firestoreService.syncLegacyProfilesToFirebase(callerProfile, { force: true });
+      await loadData();
+      toast.success(
+        `Đã chuyển và đồng bộ ${result.total} tài khoản cán bộ, giáo viên, Ban Giám hiệu (giữ nguyên toàn bộ phân quyền).`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Không thể đồng bộ danh sách tài khoản.');
+    } finally {
+      setIsSyncingAccounts(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Header */}
@@ -536,19 +558,31 @@ export function AdminUsersPage() {
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-              Quản lý Người dùng & Phân quyền RBAC
+              Quản lý Người dùng & Phân quyền
             </h1>
             <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
               {profiles.length} tài khoản
             </span>
           </div>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            Quản trị danh sách cán bộ, giáo viên; phân vai trò và thực thi chính sách bảo mật Row Level Security
+            Quản trị danh sách cán bộ, giáo viên, nhân viên và phân quyền truy cập toàn trường
           </p>
         </div>
 
         {canManageUsers && (
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {isAdmin && isFirebaseAuthenticated() && (
+              <button
+                onClick={handleSyncLegacyAccounts}
+                disabled={isSyncingAccounts}
+                className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition cursor-pointer disabled:opacity-50"
+                title="Chuyển và đồng bộ toàn bộ tài khoản giáo viên, nhân viên, Ban Giám hiệu đã tạo trước đây vào hệ thống"
+              >
+                <RefreshCw className={`w-4 h-4 text-indigo-600 ${isSyncingAccounts ? 'animate-spin' : ''}`} />
+                <span>{isSyncingAccounts ? 'Đang đồng bộ...' : 'Đồng bộ tài khoản'}</span>
+              </button>
+            )}
+
             <button
               onClick={() => setIsExcelImportOpen(true)}
               className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md shadow-emerald-200 transition cursor-pointer"

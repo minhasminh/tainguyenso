@@ -1,9 +1,18 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { AcademicYear, Profile } from '../types';
 
 export const academicYearService = {
   async getAcademicYears(callerProfile?: Profile | null): Promise<AcademicYear[]> {
+    if (isFirebaseAuthenticated()) {
+      const fbYears = await firestoreService.getAcademicYears();
+      if (fbYears && fbYears.length > 0) {
+        return fbYears;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -27,6 +36,19 @@ export const academicYearService = {
     payload: { name: string; start_date?: string; end_date?: string; is_active?: boolean },
     callerProfile: Profile | null
   ): Promise<AcademicYear> {
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.saveAcademicYear(
+        {
+          id: crypto.randomUUID(),
+          name: payload.name.trim(),
+          start_date: payload.start_date || '',
+          end_date: payload.end_date || '',
+          is_active: Boolean(payload.is_active),
+        },
+        true
+      );
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -62,6 +84,19 @@ export const academicYearService = {
     updates: { name?: string; start_date?: string; end_date?: string; is_active?: boolean },
     callerProfile: Profile | null
   ): Promise<AcademicYear> {
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.saveAcademicYear(
+        {
+          id,
+          name: updates.name?.trim() || '2026–2027',
+          start_date: updates.start_date || '',
+          end_date: updates.end_date || '',
+          is_active: Boolean(updates.is_active),
+        },
+        false
+      );
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -88,6 +123,11 @@ export const academicYearService = {
   },
 
   async deleteAcademicYear(id: string, callerProfile: Profile | null): Promise<void> {
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.deleteAcademicYear(id);
+      return;
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {

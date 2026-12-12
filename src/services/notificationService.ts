@@ -1,5 +1,7 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { AppNotification, NotificationType, Profile } from '../types';
 import { realtimeService } from './realtimeService';
 
@@ -35,6 +37,23 @@ class NotificationService {
   ): Promise<{ notifications: AppNotification[]; unreadCount: number }> {
     if (!callerProfile) {
       return { notifications: [], unreadCount: 0 };
+    }
+
+    if (isFirebaseAuthenticated()) {
+      const fbNotifs = await firestoreService.getNotifications();
+      if (fbNotifs && fbNotifs.notifications.length > 0) {
+        let list = fbNotifs.notifications;
+        if (filter?.is_read !== undefined) {
+          list = list.filter((n) => n.is_read === filter.is_read);
+        }
+        if (filter?.type) {
+          list = list.filter((n) => n.type === filter.type);
+        }
+        return {
+          notifications: list,
+          unreadCount: fbNotifs.unreadCount,
+        };
+      }
     }
 
     const client = getSupabaseClient();
@@ -88,6 +107,13 @@ class NotificationService {
 
     // Always enforce RLS isolation locally first: throws if attempting to mark another user's notification
     MockDatabaseStore.getInstance().markNotificationAsRead(id, callerProfile);
+
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.markNotificationAsRead(id).catch(() => {});
+      realtimeService.broadcastLocalChange('notifications', 'UPDATE', { id, is_read: true });
+      this.notifyChange();
+      return;
+    }
 
     const client = getSupabaseClient();
     if (client) {
@@ -161,6 +187,20 @@ class NotificationService {
       message,
       metadata
     );
+
+    if (isFirebaseAuthenticated()) {
+      await firestoreService
+        .createNotification({
+          recipient_id: recipientId,
+          recipient_uid: recipientId,
+          actor_id: actorId,
+          resource_id: resourceId,
+          type,
+          title,
+          message,
+        })
+        .catch(() => {});
+    }
 
     // 2. Persist to Supabase Cloud
     const client = getSupabaseClient();

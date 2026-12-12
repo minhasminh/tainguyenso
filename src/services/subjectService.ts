@@ -1,9 +1,18 @@
 import { getSupabaseClient, ensureSupabaseConfigLoaded } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { Subject, Profile } from '../types';
 
 export const subjectService = {
   async getSubjects(callerProfile?: Profile | null): Promise<Subject[]> {
+    if (isFirebaseAuthenticated()) {
+      const fbSubjects = await firestoreService.getSubjects();
+      if (fbSubjects && fbSubjects.length > 0) {
+        return fbSubjects;
+      }
+    }
+
     await ensureSupabaseConfigLoaded();
     const client = getSupabaseClient();
     if (client) {
@@ -35,6 +44,18 @@ export const subjectService = {
     payload: { name: string; code?: string | null; department_id?: string | null },
     callerProfile: Profile | null
   ): Promise<Subject> {
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.saveSubject(
+        {
+          id: crypto.randomUUID(),
+          name: payload.name.trim(),
+          code: payload.code ? payload.code.trim().toUpperCase() : null,
+          department_id: payload.department_id || null,
+        },
+        true
+      );
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -74,6 +95,18 @@ export const subjectService = {
     updates: { name?: string; code?: string | null; department_id?: string | null },
     callerProfile: Profile | null
   ): Promise<Subject> {
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.saveSubject(
+        {
+          id,
+          name: updates.name?.trim() || 'Môn học',
+          code: updates.code !== undefined ? (updates.code ? updates.code.trim().toUpperCase() : null) : null,
+          department_id: updates.department_id !== undefined ? updates.department_id || null : null,
+        },
+        false
+      );
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -110,6 +143,11 @@ export const subjectService = {
   },
 
   async deleteSubject(id: string, callerProfile: Profile | null): Promise<void> {
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.deleteSubject(id);
+      return;
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
@@ -19,6 +19,26 @@ interface ToastContextType {
 
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
 
+function formatToastMessage(rawMessage: string): string {
+  if (!rawMessage) return 'Đã xảy ra lỗi không xác định.';
+  const trimmed = rawMessage.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && 'operationType' in parsed && 'error' in parsed) {
+        const errText = String(parsed.error || '');
+        if (errText.toLowerCase().includes('permission') || errText.toLowerCase().includes('insufficient')) {
+          return 'Bạn không có quyền truy cập dữ liệu này trên Firebase. Vui lòng đăng nhập lại bằng tài khoản Google hợp lệ.';
+        }
+        return `Lỗi đồng bộ Firebase (${parsed.path || parsed.operationType}): ${errText}`;
+      }
+    } catch {
+      // Not valid JSON, display as-is
+    }
+  }
+  return rawMessage;
+}
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -28,8 +48,15 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 
   const toast = useCallback(
     ({ type = 'info', title, message, duration = 4000 }: { type?: ToastType; title?: string; message: string; duration?: number }) => {
+      const formattedMessage = formatToastMessage(message);
       const id = 'toast-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4);
-      setToasts((prev) => [...prev, { id, type, title, message }]);
+      setToasts((prev) => {
+        if (prev.some((t) => t.type === type && t.message === formattedMessage)) {
+          return prev;
+        }
+        const next = [...prev, { id, type, title, message: formattedMessage }];
+        return next.length > 4 ? next.slice(next.length - 4) : next;
+      });
 
       if (duration > 0) {
         setTimeout(() => {
@@ -52,8 +79,13 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     toast({ type: 'info', title: title || 'Thông báo', message });
   }, [toast]);
 
+  const contextValue = useMemo(
+    () => ({ toast, success, error, info }),
+    [toast, success, error, info]
+  );
+
   return (
-    <ToastContext.Provider value={{ toast, success, error, info }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
       {/* Toast container floating at top-right */}
       <div className="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-md w-full pointer-events-none p-2 sm:p-0">

@@ -65,12 +65,14 @@ export function ResourceDetailPage({ id }: ResourceDetailPageProps) {
   const [workflowDialogOpen, setWorkflowDialogOpen] = useState(false);
   const [selectedWorkflowAction, setSelectedWorkflowAction] = useState<WorkflowActionType | null>(null);
 
-  const loadData = async () => {
+  const loadData = async (silent = false) => {
     try {
       const data = await resourceService.getResourceById(id, profile);
       setResource(data);
-      // Log view action
-      resourceService.logResourceView(id, profile, data.title);
+      if (!silent) {
+        // Log view action only on initial load
+        resourceService.logResourceView(id, profile, data.title);
+      }
     } catch (err: any) {
       toast.error(err.message || 'Không thể tải chi tiết tài nguyên.');
     } finally {
@@ -80,11 +82,19 @@ export function ResourceDetailPage({ id }: ResourceDetailPageProps) {
 
   useEffect(() => {
     setLoading(true);
-    loadData();
+    loadData(false);
 
     const unsubscribe = realtimeService.subscribeToResources((payload) => {
-      if (payload.newRecord?.id === id || payload.oldRecord?.id === id) {
-        loadData();
+      if (payload.eventType === 'UPDATE' && payload.newRecord?.id === id) {
+        const rec = payload.newRecord as Partial<Resource>;
+        if (rec.owner || rec.department) {
+          // Local broadcast already carries full relations; merge directly without extra round-trip
+          setResource((prev) => (prev ? { ...prev, ...rec } : (rec as Resource)));
+        } else {
+          loadData(true);
+        }
+      } else if (payload.oldRecord?.id === id) {
+        loadData(true);
       }
     });
 
@@ -202,31 +212,31 @@ export function ResourceDetailPage({ id }: ResourceDetailPageProps) {
 
       switch (action) {
         case 'submit':
-          updated = await resourceService.submitResource(resource.id, comment, profile);
+          updated = await resourceService.submitResource(resource.id, comment, profile, resource);
           toast.success('Đã gửi tài nguyên tới Tổ trưởng thẩm định.');
           break;
         case 'subject_leader_approve':
-          updated = await resourceService.subjectLeaderApprove(resource.id, comment, profile);
+          updated = await resourceService.subjectLeaderApprove(resource.id, comment, profile, resource);
           toast.success('Tổ trưởng đã duyệt thẩm định và chuyển lên Ban Giám hiệu.');
           break;
         case 'subject_leader_revision':
-          updated = await resourceService.subjectLeaderRevision(resource.id, comment, profile);
+          updated = await resourceService.subjectLeaderRevision(resource.id, comment, profile, resource);
           toast.success('Đã gửi yêu cầu chỉnh sửa tới giáo viên.');
           break;
         case 'subject_leader_reject':
-          updated = await resourceService.subjectLeaderReject(resource.id, comment, profile);
+          updated = await resourceService.subjectLeaderReject(resource.id, comment, profile, resource);
           toast.error('Đã từ chối duyệt tài nguyên.');
           break;
         case 'school_approve':
-          updated = await resourceService.schoolApprove(resource.id, comment, profile);
+          updated = await resourceService.schoolApprove(resource.id, comment, profile, resource);
           toast.success('Ban Giám hiệu đã phê duyệt chính thức tài nguyên.');
           break;
         case 'school_revision':
-          updated = await resourceService.schoolRevision(resource.id, comment, profile);
+          updated = await resourceService.schoolRevision(resource.id, comment, profile, resource);
           toast.success('Đã gửi yêu cầu điều chỉnh hoàn thiện tới giáo viên.');
           break;
         case 'school_reject':
-          updated = await resourceService.schoolReject(resource.id, comment, profile);
+          updated = await resourceService.schoolReject(resource.id, comment, profile, resource);
           toast.error('Ban Giám hiệu từ chối phê duyệt tài nguyên.');
           break;
       }

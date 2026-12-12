@@ -1,0 +1,797 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL HARDENED PRIMITIVES
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        (
+          'firebase' in request.auth.token && (
+            request.auth.token.firebase.sign_in_provider == 'google.com' ||
+            (
+              'identities' in request.auth.token.firebase &&
+              'google.com' in request.auth.token.firebase.identities
+            )
+          )
+        )
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data) || data[field] == null || data[field] is number;
+    }
+
+    function isOptionalStringList(data, field, maxItems) {
+      return !(field in data) || data[field] == null || (
+        data[field] is list &&
+        data[field].size() <= maxItems &&
+        (data[field].size() == 0 || (data[field][0] is string && data[field][0].size() <= 128))
+      );
+    }
+
+    function isValidEmailId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 254 && id.matches('^[^/\\s]+@[^/\\s]+$');
+    }
+
+    function callerEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function hasRoleGrant() {
+      return isVerifiedUser() &&
+        callerEmailLower() != '' &&
+        exists(/databases/$(database)/documents/role_grants/$(callerEmailLower()));
+    }
+
+    function callerRoleGrant() {
+      return get(/databases/$(database)/documents/role_grants/$(callerEmailLower()));
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && (
+        ('email' in request.auth.token && request.auth.token.email.lower() == 'minhld@hue.edu.vn') ||
+        (
+          'firebase' in request.auth.token &&
+          'identities' in request.auth.token.firebase &&
+          'email' in request.auth.token.firebase.identities &&
+          'minhld@hue.edu.vn' in request.auth.token.firebase.identities.email
+        )
+      );
+    }
+
+    // Trusted Admin check: bootstrapped owner email (minhld@hue.edu.vn), admin-issued role_grant, or /admins/{uid}
+    function isAdmin() {
+      return isVerifiedUser() && (
+        isBootstrappedAdmin() ||
+        (hasRoleGrant() && callerRoleGrant().data.role == 'ADMIN' && callerRoleGrant().data.status == 'active') ||
+        (
+          !(hasRoleGrant() && callerRoleGrant().data.role != 'ADMIN') &&
+          callerEmailLower() != 'ducminh1973@gmail.com' &&
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
+      );
+    }
+
+    function callerPublicProfile() {
+      return get(/databases/$(database)/documents/profiles_public/$(request.auth.uid));
+    }
+
+    function hasCallerProfile() {
+      return isVerifiedUser() && exists(/databases/$(database)/documents/profiles_public/$(request.auth.uid));
+    }
+
+    function callerRole() {
+      return hasCallerProfile()
+        ? callerPublicProfile().data.role
+        : (hasRoleGrant() ? callerRoleGrant().data.role : '');
+    }
+
+    function isSchoolManager() {
+      return isAdmin() || (isVerifiedUser() && callerRole() in ['ADMIN', 'SCHOOL_ADMIN', 'VICE_PRINCIPAL']);
+    }
+
+    function isReviewer() {
+      return isSchoolManager() || (isVerifiedUser() && callerRole() in ['SUBJECT_LEADER', 'VICE_SUBJECT_LEADER']);
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (Pillar 2: Anti-Update-Gap)
+    // =========================================================================
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.role == 'ADMIN' &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidProfilePublic(data) {
+      return data.keys().hasAll(['id', 'full_name', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'uid', 'full_name', 'avatar_url', 'department_id', 'department_ids',
+          'subject_id', 'role', 'status', 'created_at', 'updated_at', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOptionalString(data, 'uid', 128) &&
+        data.full_name is string && data.full_name.size() >= 1 && data.full_name.size() <= 150 &&
+        isOptionalString(data, 'avatar_url', 1000) &&
+        isOptionalString(data, 'department_id', 128) &&
+        isOptionalStringList(data, 'department_ids', 10) &&
+        isOptionalString(data, 'subject_id', 128) &&
+        data.role in ['ADMIN', 'TEACHER', 'SUBJECT_LEADER', 'VICE_SUBJECT_LEADER', 'SCHOOL_ADMIN', 'VICE_PRINCIPAL'] &&
+        data.status in ['active', 'inactive', 'locked'] &&
+        isOptionalString(data, 'created_at', 64) &&
+        isOptionalString(data, 'updated_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProfilePrivate(data) {
+      return data.keys().hasAll(['id', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'uid', 'email', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isOptionalString(data, 'uid', 128) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoleGrant(data) {
+      return data.keys().hasAll(['email', 'profile_id', 'full_name', 'role', 'status', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'email', 'profile_id', 'full_name', 'role', 'status',
+          'department_id', 'department_ids', 'subject_id', 'updatedAt'
+        ]) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        isValidId(data.profile_id) &&
+        data.full_name is string && data.full_name.size() >= 1 && data.full_name.size() <= 150 &&
+        data.role in ['ADMIN', 'TEACHER', 'SUBJECT_LEADER', 'VICE_SUBJECT_LEADER', 'SCHOOL_ADMIN', 'VICE_PRINCIPAL'] &&
+        data.status in ['active', 'inactive', 'locked'] &&
+        isOptionalString(data, 'department_id', 128) &&
+        isOptionalStringList(data, 'department_ids', 10) &&
+        isOptionalString(data, 'subject_id', 128) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDepartment(data) {
+      return data.keys().hasAll(['id', 'name', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'description', 'leader_id', 'created_at', 'updated_at', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        isOptionalString(data, 'description', 1000) &&
+        isOptionalString(data, 'leader_id', 128) &&
+        isOptionalString(data, 'created_at', 64) &&
+        isOptionalString(data, 'updated_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubject(data) {
+      return data.keys().hasAll(['id', 'name', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'code', 'department_id', 'created_at', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        isOptionalString(data, 'code', 50) &&
+        isOptionalString(data, 'department_id', 128) &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGrade(data) {
+      return data.keys().hasAll(['id', 'name', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'level', 'created_at', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isOptionalString(data, 'level', 50) &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidResourceType(data) {
+      return data.keys().hasAll(['id', 'name', 'is_active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'code', 'description', 'is_active', 'created_at', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        isOptionalString(data, 'code', 50) &&
+        isOptionalString(data, 'description', 500) &&
+        data.is_active is bool &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAcademicYear(data) {
+      return data.keys().hasAll(['id', 'name', 'is_active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'start_date', 'end_date', 'is_active', 'created_at', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 64 &&
+        isOptionalString(data, 'start_date', 32) &&
+        isOptionalString(data, 'end_date', 32) &&
+        data.is_active is bool &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidResource(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'owner_id', 'owner_uid', 'resource_type', 'resource_url', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'public_token', 'title', 'description', 'owner_id', 'owner_uid', 'owner_name', 'owner_role',
+          'teacher_id', 'department_id', 'department_name', 'subject_id', 'subject_name', 'subject_code',
+          'grade_id', 'grade_name', 'class_name', 'school_year', 'academic_year_id', 'topic',
+          'resource_type', 'resource_url', 'file_name', 'file_extension', 'file_size', 'status',
+          'created_at', 'updated_at', 'submitted_at', 'subject_leader_reviewed_at', 'subject_leader_reviewed_by',
+          'school_reviewed_at', 'school_reviewed_by', 'approved_at', 'approved_by', 'approver_name',
+          'rejection_reason', 'archived_at', 'archived_by', 'source_type', 'google_form_submission_id',
+          'google_drive_file_id', 'synced_at', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOptionalString(data, 'public_token', 64) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 500 &&
+        isOptionalString(data, 'description', 5000) &&
+        data.owner_id is string && data.owner_id.size() >= 1 && data.owner_id.size() <= 128 &&
+        data.owner_uid is string && data.owner_uid.size() >= 1 && data.owner_uid.size() <= 128 &&
+        isOptionalString(data, 'owner_name', 150) &&
+        isOptionalString(data, 'owner_role', 50) &&
+        isOptionalString(data, 'teacher_id', 128) &&
+        isOptionalString(data, 'department_id', 128) &&
+        isOptionalString(data, 'department_name', 150) &&
+        isOptionalString(data, 'subject_id', 128) &&
+        isOptionalString(data, 'subject_name', 150) &&
+        isOptionalString(data, 'subject_code', 50) &&
+        isOptionalString(data, 'grade_id', 128) &&
+        isOptionalString(data, 'grade_name', 100) &&
+        isOptionalString(data, 'class_name', 100) &&
+        isOptionalString(data, 'school_year', 64) &&
+        isOptionalString(data, 'academic_year_id', 128) &&
+        isOptionalString(data, 'topic', 500) &&
+        data.resource_type is string && data.resource_type.size() >= 1 && data.resource_type.size() <= 150 &&
+        data.resource_url is string && data.resource_url.size() >= 1 && data.resource_url.size() <= 2000 &&
+        isOptionalString(data, 'file_name', 300) &&
+        isOptionalString(data, 'file_extension', 32) &&
+        isOptionalNumber(data, 'file_size') &&
+        data.status in [
+          'draft', 'submitted', 'subject_leader_approved', 'pending_school_approval',
+          'approved', 'rejected', 'rejected_by_subject_leader', 'rejected_by_school',
+          'revision_required', 'archived'
+        ] &&
+        isOptionalString(data, 'created_at', 64) &&
+        isOptionalString(data, 'updated_at', 64) &&
+        isOptionalString(data, 'submitted_at', 64) &&
+        isOptionalString(data, 'subject_leader_reviewed_at', 64) &&
+        isOptionalString(data, 'subject_leader_reviewed_by', 128) &&
+        isOptionalString(data, 'school_reviewed_at', 64) &&
+        isOptionalString(data, 'school_reviewed_by', 128) &&
+        isOptionalString(data, 'approved_at', 64) &&
+        isOptionalString(data, 'approved_by', 128) &&
+        isOptionalString(data, 'approver_name', 150) &&
+        isOptionalString(data, 'rejection_reason', 2000) &&
+        isOptionalString(data, 'archived_at', 64) &&
+        isOptionalString(data, 'archived_by', 128) &&
+        (!('source_type' in data) || data.source_type == null || data.source_type in ['manual', 'google_form', 'google_drive', 'api']) &&
+        isOptionalString(data, 'google_form_submission_id', 256) &&
+        isOptionalString(data, 'google_drive_file_id', 256) &&
+        isOptionalString(data, 'synced_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalHistory(data) {
+      return data.keys().hasAll([
+          'id', 'resource_id', 'actor_id', 'actor_uid', 'action', 'previous_status', 'new_status', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'resource_id', 'resource_owner_uid', 'actor_id', 'actor_uid', 'actor_name', 'actor_role',
+          'action', 'previous_status', 'new_status', 'comment', 'created_at', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.resource_id) &&
+        isOptionalString(data, 'resource_owner_uid', 128) &&
+        data.actor_id is string && data.actor_id.size() >= 1 && data.actor_id.size() <= 128 &&
+        data.actor_uid is string && data.actor_uid.size() >= 1 && data.actor_uid.size() <= 128 &&
+        isOptionalString(data, 'actor_name', 150) &&
+        isOptionalString(data, 'actor_role', 50) &&
+        data.action in [
+          'submit', 'subject_leader_approve', 'subject_leader_reject',
+          'school_approve', 'school_reject', 'request_revision', 'resubmit', 'archive'
+        ] &&
+        data.previous_status is string && data.previous_status.size() <= 64 &&
+        data.new_status is string && data.new_status.size() <= 64 &&
+        isOptionalString(data, 'comment', 2000) &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'id', 'recipient_id', 'actor_id', 'actor_uid', 'type', 'title', 'message', 'is_read', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'recipient_id', 'recipient_uid', 'actor_id', 'actor_uid', 'resource_id',
+          'type', 'title', 'message', 'is_read', 'read_at', 'created_at', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.recipient_id is string && data.recipient_id.size() >= 1 && data.recipient_id.size() <= 128 &&
+        isOptionalString(data, 'recipient_uid', 128) &&
+        data.actor_id is string && data.actor_id.size() >= 1 && data.actor_id.size() <= 128 &&
+        data.actor_uid is string && data.actor_uid.size() >= 1 && data.actor_uid.size() <= 128 &&
+        isOptionalString(data, 'resource_id', 128) &&
+        data.type is string && data.type.size() >= 1 && data.type.size() <= 64 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
+        data.is_read is bool &&
+        isOptionalString(data, 'read_at', 64) &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['id', 'user_id', 'actor_uid', 'action', 'entity_type', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'user_id', 'actor_uid', 'actor_name', 'actor_role',
+          'action', 'entity_type', 'entity_id', 'description', 'created_at', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 128 &&
+        data.actor_uid is string && data.actor_uid.size() >= 1 && data.actor_uid.size() <= 128 &&
+        isOptionalString(data, 'actor_name', 150) &&
+        isOptionalString(data, 'actor_role', 50) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 64 &&
+        data.entity_type is string && data.entity_type.size() >= 1 && data.entity_type.size() <= 64 &&
+        isOptionalString(data, 'entity_id', 128) &&
+        isOptionalString(data, 'description', 1000) &&
+        isOptionalString(data, 'created_at', 64) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSavedSearch(data) {
+      return data.keys().hasAll(['id', 'user_id', 'owner_uid', 'name', 'filters_json', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'user_id', 'owner_uid', 'name', 'filters_json', 'created_at', 'updated_at', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 128 &&
+        data.owner_uid is string && data.owner_uid.size() >= 1 && data.owner_uid.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.filters_json is map &&
+        isOptionalString(data, 'created_at', 64) &&
+        isOptionalString(data, 'updated_at', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSystemSetting(data) {
+      return data.keys().hasAll(['key', 'value', 'updatedAt']) &&
+        data.keys().hasOnly(['key', 'value', 'updated_by', 'updated_at', 'updatedAt']) &&
+        isValidId(data.key) &&
+        data.value is map &&
+        isOptionalString(data, 'updated_by', 128) &&
+        isOptionalString(data, 'updated_at', 64) &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // CONNECTION CHECK DOCUMENT
+    // =========================================================================
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // =========================================================================
+    // ADMINS REGISTRY
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminRecord(incoming()) &&
+        incoming().uid == uid && incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(uid) && isValidAdminRecord(incoming()) &&
+        incoming().uid == existing().uid && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(uid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == uid));
+    }
+
+    // =========================================================================
+    // PROFILES (SPLIT COLLECTION FOR PII ISOLATION - Pillar 6)
+    // =========================================================================
+    match /profiles_public/{profileId} {
+      allow get: if isVerifiedUser() && isValidId(profileId);
+      allow list: if isVerifiedUser() && (
+        resource.data.status == 'active' ||
+        resource.data.uid == request.auth.uid ||
+        isAdmin() ||
+        isSchoolManager()
+      );
+      allow create: if isVerifiedUser() && isValidId(profileId) && isValidProfilePublic(incoming()) &&
+        incoming().id == profileId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            profileId == request.auth.uid &&
+            incoming().uid == request.auth.uid && (
+              (incoming().role == 'TEACHER' && incoming().status == 'active') ||
+              (
+                hasRoleGrant() &&
+                incoming().role == callerRoleGrant().data.role &&
+                incoming().status == callerRoleGrant().data.status
+              )
+            )
+          )
+        );
+      allow update: if isVerifiedUser() && isValidId(profileId) && isValidProfilePublic(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            (profileId == request.auth.uid || existing().uid == request.auth.uid) &&
+            incoming().status == existing().status && (
+              (
+                incoming().role == existing().role &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'avatar_url', 'updated_at', 'updatedAt'])
+              ) ||
+              (
+                incoming().role == 'TEACHER' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updated_at', 'updatedAt'])
+              )
+            )
+          ) || (
+            hasRoleGrant() &&
+            callerRoleGrant().data.profile_id == profileId &&
+            incoming().role == 'TEACHER' &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updated_at', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(profileId);
+    }
+
+    match /profiles_private/{profileId} {
+      allow get: if isVerifiedUser() && isValidId(profileId) && (
+        profileId == request.auth.uid ||
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser() && isValidId(profileId) && isValidProfilePrivate(incoming()) &&
+        incoming().id == profileId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (profileId == request.auth.uid && incoming().uid == request.auth.uid)
+        );
+      allow update: if isVerifiedUser() && isValidId(profileId) && isValidProfilePrivate(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            (profileId == request.auth.uid || existing().uid == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(profileId);
+    }
+
+    // =========================================================================
+    // ROLE GRANTS (PRE-AUTHORIZED SCHOOL STAFF ROLES, EMAIL-SCOPED)
+    // =========================================================================
+    match /role_grants/{emailId} {
+      allow get: if isVerifiedUser() && isValidEmailId(emailId) && (
+        isAdmin() || callerEmailLower() == emailId
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidEmailId(emailId) && isValidRoleGrant(incoming()) &&
+        incoming().email == emailId && incoming().updatedAt == request.time;
+      allow update: if isValidEmailId(emailId) && isValidRoleGrant(incoming()) &&
+        incoming().email == existing().email && incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isVerifiedUser() &&
+            callerEmailLower() == emailId &&
+            incoming().role == 'TEACHER' &&
+            incoming().status == existing().status &&
+            incoming().profile_id == existing().profile_id &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidEmailId(emailId);
+    }
+
+    // =========================================================================
+    // MASTER CURRICULUM CATALOGS (Departments, Subjects, Grades, Types, Years)
+    // =========================================================================
+    match /departments/{departmentId} {
+      allow get: if isVerifiedUser() && isValidId(departmentId);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.name > '');
+      allow create: if isAdmin() && isValidId(departmentId) && isValidDepartment(incoming()) &&
+        incoming().id == departmentId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(departmentId) && isValidDepartment(incoming()) &&
+        incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(departmentId);
+    }
+
+    match /subjects/{subjectId} {
+      allow get: if isVerifiedUser() && isValidId(subjectId);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.name > '');
+      allow create: if isAdmin() && isValidId(subjectId) && isValidSubject(incoming()) &&
+        incoming().id == subjectId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(subjectId) && isValidSubject(incoming()) &&
+        incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(subjectId);
+    }
+
+    match /grades/{gradeId} {
+      allow get: if isVerifiedUser() && isValidId(gradeId);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.name > '');
+      allow create: if isAdmin() && isValidId(gradeId) && isValidGrade(incoming()) &&
+        incoming().id == gradeId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(gradeId) && isValidGrade(incoming()) &&
+        incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(gradeId);
+    }
+
+    match /resource_types/{typeId} {
+      allow get: if isVerifiedUser() && isValidId(typeId);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.name > '');
+      allow create: if isAdmin() && isValidId(typeId) && isValidResourceType(incoming()) &&
+        incoming().id == typeId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(typeId) && isValidResourceType(incoming()) &&
+        incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(typeId);
+    }
+
+    match /academic_years/{yearId} {
+      allow get: if isVerifiedUser() && isValidId(yearId);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.name > '');
+      allow create: if isAdmin() && isValidId(yearId) && isValidAcademicYear(incoming()) &&
+        incoming().id == yearId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(yearId) && isValidAcademicYear(incoming()) &&
+        incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(yearId);
+    }
+
+    // =========================================================================
+    // RESOURCES (TWO-TIER APPROVAL WORKFLOW + TIERED IDENTITY + TERMINAL LOCK)
+    // =========================================================================
+    match /resources/{resourceId} {
+      allow get: if isValidId(resourceId) && (
+        resource.data.status == 'approved' ||
+        (isVerifiedUser() && (
+          resource.data.owner_uid == request.auth.uid ||
+          isReviewer() ||
+          isAdmin()
+        ))
+      );
+
+      allow list: if (
+        resource.data.status == 'approved' ||
+        (isVerifiedUser() && (
+          resource.data.owner_uid == request.auth.uid ||
+          isReviewer() ||
+          isAdmin()
+        ))
+      );
+
+      allow create: if isVerifiedUser() && isValidId(resourceId) && isValidResource(incoming()) &&
+        incoming().id == resourceId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            incoming().owner_uid == request.auth.uid &&
+            incoming().status in ['draft', 'submitted'] &&
+            (!('approved_at' in incoming()) || incoming().approved_at == null) &&
+            (!('approved_by' in incoming()) || incoming().approved_by == null)
+          )
+        );
+
+      allow update: if isVerifiedUser() && isValidId(resourceId) && isValidResource(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().owner_uid == existing().owner_uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status != 'archived' && (
+              // Action 1: Owner edits draft/revision resource or submits for review
+              (
+                existing().owner_uid == request.auth.uid &&
+                existing().status in ['draft', 'revision_required'] &&
+                incoming().status in ['draft', 'submitted', 'revision_required'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'title', 'description', 'department_id', 'department_name',
+                  'subject_id', 'subject_name', 'subject_code', 'grade_id', 'grade_name',
+                  'class_name', 'school_year', 'academic_year_id', 'topic',
+                  'resource_type', 'resource_url', 'file_name', 'file_extension', 'file_size',
+                  'status', 'submitted_at', 'updated_at', 'updatedAt'
+                ])
+              ) ||
+              // Action 2: Subject Leader / Reviewer reviews submitted resource
+              (
+                isReviewer() &&
+                existing().status == 'submitted' &&
+                incoming().status in ['pending_school_approval', 'revision_required', 'rejected_by_subject_leader'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'rejection_reason', 'subject_leader_reviewed_at',
+                  'subject_leader_reviewed_by', 'updated_at', 'updatedAt'
+                ])
+              ) ||
+              // Action 3: School Manager (Principal / Vice Principal) approves/revises/rejects pending_school_approval
+              (
+                isSchoolManager() &&
+                existing().status == 'pending_school_approval' &&
+                incoming().status in ['approved', 'revision_required', 'rejected_by_school'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'approved_at', 'approved_by', 'approver_name', 'rejection_reason',
+                  'school_reviewed_at', 'school_reviewed_by', 'updated_at', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(resourceId) && (
+        isAdmin() || (
+          existing().owner_uid == request.auth.uid &&
+          existing().status in ['draft', 'revision_required']
+        )
+      );
+    }
+
+    // =========================================================================
+    // APPROVAL HISTORY (APPEND-ONLY)
+    // =========================================================================
+    match /approval_history/{historyId} {
+      allow get: if isVerifiedUser() && isValidId(historyId) && (
+        isAdmin() ||
+        isReviewer() ||
+        resource.data.actor_uid == request.auth.uid ||
+        resource.data.resource_owner_uid == request.auth.uid
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() ||
+        isReviewer() ||
+        resource.data.actor_uid == request.auth.uid ||
+        resource.data.resource_owner_uid == request.auth.uid
+      );
+      allow create: if isVerifiedUser() && isValidId(historyId) && isValidApprovalHistory(incoming()) &&
+        incoming().id == historyId &&
+        incoming().createdAt == request.time && (
+          isAdmin() || (
+            incoming().actor_uid == request.auth.uid &&
+            exists(/databases/$(database)/documents/resources/$(incoming().resource_id))
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // NOTIFICATIONS (USER-SCOPED)
+    // =========================================================================
+    match /notifications/{notificationId} {
+      allow get: if isVerifiedUser() && isValidId(notificationId) && (
+        resource.data.recipient_uid == request.auth.uid ||
+        resource.data.recipient_id == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.recipient_uid == request.auth.uid ||
+        resource.data.recipient_id == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser() && isValidId(notificationId) && isValidNotification(incoming()) &&
+        incoming().id == notificationId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || incoming().actor_uid == request.auth.uid
+        );
+      allow update: if isVerifiedUser() && isValidId(notificationId) && isValidNotification(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            (existing().recipient_uid == request.auth.uid || existing().recipient_id == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['is_read', 'read_at', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(notificationId) && (
+        isAdmin() ||
+        existing().recipient_uid == request.auth.uid ||
+        existing().recipient_id == request.auth.uid
+      );
+    }
+
+    // =========================================================================
+    // ACTIVITY LOGS (APPEND-ONLY)
+    // =========================================================================
+    match /activity_logs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && (
+        isAdmin() || isSchoolManager() || resource.data.actor_uid == request.auth.uid
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() || isSchoolManager() || resource.data.actor_uid == request.auth.uid
+      );
+      allow create: if isVerifiedUser() && isValidId(logId) && isValidActivityLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().createdAt == request.time && (
+          isAdmin() || incoming().actor_uid == request.auth.uid
+        );
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // SAVED SEARCHES (OWNER-PRIVATE)
+    // =========================================================================
+    match /saved_searches/{searchId} {
+      allow get: if isVerifiedUser() && isValidId(searchId) && (
+        resource.data.owner_uid == request.auth.uid || isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.owner_uid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerifiedUser() && isValidId(searchId) && isValidSavedSearch(incoming()) &&
+        incoming().id == searchId &&
+        incoming().owner_uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(searchId) && isValidSavedSearch(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().owner_uid == existing().owner_uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().owner_uid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'filters_json', 'updated_at', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(searchId) && (
+        existing().owner_uid == request.auth.uid || isAdmin()
+      );
+    }
+
+    // =========================================================================
+    // SYSTEM SETTINGS
+    // =========================================================================
+    match /system_settings/{settingId} {
+      allow get: if isVerifiedUser() && isValidId(settingId) && (
+        isAdmin() || isSchoolManager() || settingId == 'google_drive_config' || settingId == 'firebase_migration_status'
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(settingId) && isValidSystemSetting(incoming()) &&
+        incoming().key == settingId && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(settingId) && isValidSystemSetting(incoming()) &&
+        incoming().key == existing().key && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+  }
+}

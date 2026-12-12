@@ -1,5 +1,7 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { SavedSearch, Profile, ResourceFilterParams } from '../types';
 
 export const savedSearchService = {
@@ -8,6 +10,13 @@ export const savedSearchService = {
    */
   async getSavedSearches(callerProfile: Profile | null): Promise<SavedSearch[]> {
     if (!callerProfile) return [];
+
+    if (isFirebaseAuthenticated()) {
+      const fbSearches = await firestoreService.getSavedSearches();
+      if (fbSearches) {
+        return fbSearches;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
@@ -40,6 +49,10 @@ export const savedSearchService = {
     if (!callerProfile) throw new Error('Chưa đăng nhập');
     if (!name.trim()) throw new Error('Vui lòng nhập tên cho bộ lọc');
 
+    if (isFirebaseAuthenticated()) {
+      return firestoreService.createSavedSearch(callerProfile.id, name.trim(), filters);
+    }
+
     const client = getSupabaseClient();
     if (client) {
       try {
@@ -69,6 +82,11 @@ export const savedSearchService = {
    */
   async deleteSavedSearch(callerProfile: Profile | null, id: string): Promise<void> {
     if (!callerProfile) throw new Error('Chưa đăng nhập');
+
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.deleteSavedSearch(id);
+      return;
+    }
 
     const client = getSupabaseClient();
     if (client) {

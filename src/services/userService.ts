@@ -1,5 +1,7 @@
 import { getSupabaseClient, ensureSupabaseConfigLoaded } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { realtimeService } from './realtimeService';
 import { Profile, UserRole, UserStatus } from '../types';
 import { getUserDepartmentIds } from '../utils/formatters';
@@ -57,6 +59,20 @@ const isValidUUID = (str?: string | null): boolean =>
 
 export const userService = {
   async getProfiles(callerProfile: Profile | null): Promise<Profile[]> {
+    if (isFirebaseAuthenticated()) {
+      // Automatically transfer all previously created school accounts into Firebase (runs once via sentinel flag)
+      await firestoreService.syncLegacyProfilesToFirebase(callerProfile).catch((err) => {
+        console.warn('[Firebase] Auto-sync legacy profiles warning:', err);
+      });
+
+      const fbProfiles = await firestoreService.getProfiles(callerProfile);
+      // Only treat Firestore as complete when it contains more than just a single bootstrap admin profile
+      if (fbProfiles && fbProfiles.length > 1) {
+        MockDatabaseStore.getInstance().syncAllProfilesFromLive(fbProfiles);
+        return fbProfiles;
+      }
+    }
+
     await ensureSupabaseConfigLoaded();
 
     // 1. Prioritize /api/users because it merges the persistent multi-department mapping (userDepartmentsMap)
@@ -276,9 +292,25 @@ export const userService = {
       } else if (!updatedProfile.department_ids || updatedProfile.department_ids.length === 0) {
         updatedProfile.department_ids = getUserDepartmentIds(updatedProfile);
       }
+      if (isFirebaseAuthenticated()) {
+        await firestoreService.upsertProfile(updatedProfile).catch((e) =>
+          console.warn('[Firebase] upsertProfile sync warning:', e)
+        );
+      }
       MockDatabaseStore.getInstance().syncProfileFromLive(updatedProfile);
       realtimeService.broadcastLocalChange('profiles', 'UPDATE', updatedProfile);
       return updatedProfile;
+    }
+
+    if (isFirebaseAuthenticated()) {
+      const fbUpdated = await firestoreService.upsertProfile({
+        ...updates,
+        id: targetUserId,
+        department_ids: rawDeptIds || updates.department_ids,
+      });
+      MockDatabaseStore.getInstance().syncProfileFromLive(fbUpdated);
+      realtimeService.broadcastLocalChange('profiles', 'UPDATE', fbUpdated);
+      return fbUpdated;
     }
 
     const localUpdated = MockDatabaseStore.getInstance().updateProfile(targetUserId, updates, callerProfile);
@@ -426,9 +458,31 @@ export const userService = {
       } else if (!savedProfile.department_ids || savedProfile.department_ids.length === 0) {
         savedProfile.department_ids = getUserDepartmentIds(savedProfile);
       }
+      if (isFirebaseAuthenticated()) {
+        await firestoreService.upsertProfile(savedProfile).catch((e) =>
+          console.warn('[Firebase] createProfile sync warning:', e)
+        );
+      }
       MockDatabaseStore.getInstance().syncProfileFromLive(savedProfile, pwdToStore);
       realtimeService.broadcastLocalChange('profiles', 'INSERT', savedProfile);
       return savedProfile;
+    }
+
+    if (isFirebaseAuthenticated()) {
+      const fbCreated = await firestoreService.upsertProfile({
+        id,
+        full_name: data.full_name.trim(),
+        email: data.email.trim().toLowerCase(),
+        role: data.role,
+        status: data.status,
+        department_id: cleanDeptId,
+        department_ids: data.department_ids || (cleanDeptId ? [cleanDeptId] : []),
+        subject_id: cleanSubjId,
+        avatar_url: data.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(data.full_name)}`,
+      });
+      MockDatabaseStore.getInstance().syncProfileFromLive(fbCreated, pwdToStore);
+      realtimeService.broadcastLocalChange('profiles', 'INSERT', fbCreated);
+      return fbCreated;
     }
 
     // If online was attempted and failed, do not silently swallow unless strictly offline
@@ -530,6 +584,10 @@ export const userService = {
     userId: string,
     callerProfile: Profile | null
   ): Promise<void> {
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.deleteProfile(userId);
+    }
+
     await ensureSupabaseConfigLoaded();
     const client = getSupabaseClient();
     if (client) {

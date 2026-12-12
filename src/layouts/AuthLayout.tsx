@@ -1,5 +1,5 @@
 import React from 'react';
-import { School, ShieldCheck } from 'lucide-react';
+import { School } from 'lucide-react';
 
 interface AuthLayoutProps {
   children: React.ReactNode;
@@ -8,34 +8,48 @@ interface AuthLayoutProps {
   maxWidth?: string;
 }
 
-export function AuthLayout({ children, title, subtitle, maxWidth = 'sm:max-w-md' }: AuthLayoutProps) {
+export function AuthLayout({
+  children,
+  title,
+  subtitle,
+  maxWidth = 'sm:max-w-[420px]',
+}: AuthLayoutProps) {
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-100 via-indigo-50/40 to-slate-100 flex flex-col justify-center py-10 sm:px-6 lg:px-8">
-      <div className={`sm:mx-auto sm:w-full ${maxWidth} text-center px-4`}>
-        <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-indigo-600 text-white shadow-md shadow-indigo-200 mb-4">
-          <School className="w-8 h-8" />
+    <div className="min-h-screen bg-slate-50 flex flex-col justify-center px-4 py-12 sm:px-6">
+      <div className={`w-full mx-auto ${maxWidth}`}>
+        {/* School brand lockup */}
+        <div className="flex flex-col items-center text-center mb-8">
+          <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center mb-4">
+            <School className="w-6 h-6" />
+          </div>
+          <p className="text-xs font-medium text-slate-500 tracking-tight">
+            Trường TH và THCS Nguyễn Đình Anh
+          </p>
+          <h1 className="mt-1 text-xl font-semibold text-slate-900 tracking-tight [text-wrap:balance]">
+            Quản lý Tài nguyên số Giáo viên
+          </h1>
         </div>
-        <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-          QUẢN LÝ TÀI NGUYÊN SỐ GIÁO VIÊN
-        </h1>
-        <p className="mt-1.5 text-xs text-slate-600 font-medium">
-          Trường Tiểu học và Trung học cơ sở Nguyễn Đình Anh
-        </p>
-      </div>
 
-      <div className={`mt-6 sm:mx-auto sm:w-full ${maxWidth} px-4 sm:px-0`}>
-        <div className="bg-white py-8 px-6 sm:px-8 shadow-xl shadow-slate-200/50 rounded-2xl border border-slate-200/80">
+        {/* Single-elevation form surface */}
+        <div className="bg-white rounded-2xl border border-slate-200/90 p-6 sm:p-8 shadow-xs">
           <div className="mb-6">
-            <h2 className="text-lg font-bold text-slate-900">{title}</h2>
-            {subtitle && <p className="text-xs text-slate-500 mt-1">{subtitle}</p>}
+            <h2 className="text-lg font-semibold text-slate-900 tracking-tight">
+              {title}
+            </h2>
+            {subtitle && (
+              <p className="mt-1 text-sm text-slate-500 leading-relaxed">
+                {subtitle}
+              </p>
+            )}
           </div>
 
           {children}
         </div>
 
-        <div className="mt-6 text-center text-xs text-slate-500">
-          Phiên bản 1.0 &bull; Supabase Auth &bull; PostgreSQL Row Level Security
-        </div>
+        {/* Minimal footer */}
+        <p className="mt-8 text-center text-xs text-slate-400">
+          Trường TH và THCS Nguyễn Đình Anh
+        </p>
       </div>
     </div>
   );

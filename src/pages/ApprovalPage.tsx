@@ -1,27 +1,31 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Clock,
   CheckCircle2,
   AlertCircle,
   FileText,
-  Filter,
   Search,
-  ExternalLink,
+  ChevronLeft,
   ChevronRight,
   ShieldCheck,
   Building2,
-  BookOpen,
-  Calendar,
-  Layers,
-  MessageSquare,
 } from 'lucide-react';
 import { resourceService } from '../services/resourceService';
 import { departmentService } from '../services/departmentService';
+import { realtimeService } from '../services/realtimeService';
 import { Resource, Department } from '../types';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
 import { getResourceStatusInfo, formatVietnamDateTime, getUserDepartmentIds, isResourceInDepartments } from '../utils/formatters';
 import { ApprovalActionDialog, WorkflowActionType } from '../components/resources/ApprovalActionDialog';
+
+const PAGE_SIZE = 20;
+const APPROVAL_STATUSES = [
+  'submitted',
+  'pending_school_approval',
+  'revision_required',
+  'approved',
+] as const;
 
 export function ApprovalPage() {
   const { profile } = useAuth();
@@ -33,17 +37,21 @@ export function ApprovalPage() {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDepartment, setSelectedDepartment] = useState<string>('all');
+  const [currentPage, setCurrentPage] = useState(1);
 
   // Action dialog modal
   const [activeResource, setActiveResource] = useState<Resource | null>(null);
   const [actionType, setActionType] = useState<WorkflowActionType | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
 
-  const fetchResources = async () => {
+  const fetchResources = useCallback(async () => {
     setLoading(true);
     try {
       const [res, deptList] = await Promise.all([
-        resourceService.getResources(profile, { pageSize: 9999 }),
+        resourceService.getResources(profile, {
+          statuses: [...APPROVAL_STATUSES],
+          pageSize: 9999,
+        }),
         departmentService.getDepartments(profile).catch(() => []),
       ]);
       setResources(res.data);
@@ -53,46 +61,109 @@ export function ApprovalPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [profile]);
 
   useEffect(() => {
     fetchResources();
-  }, [profile]);
 
-  const userDepts = getUserDepartmentIds(profile);
+    const unsubscribe = realtimeService.subscribeToResources((payload) => {
+      if (payload.eventType === 'UPDATE' && payload.newRecord?.id) {
+        const updated = payload.newRecord as Partial<Resource>;
+        setResources((prev) => {
+          const exists = prev.some((r) => r.id === updated.id);
+          if (!exists) return prev;
+          return prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
+        });
+      } else if (payload.eventType === 'DELETE' && payload.oldRecord?.id) {
+        const deletedId = payload.oldRecord.id;
+        setResources((prev) => prev.filter((r) => r.id !== deletedId));
+      }
+    });
+
+    return unsubscribe;
+  }, [fetchResources]);
+
+  const userDepts = useMemo(() => getUserDepartmentIds(profile), [profile]);
   const isGlobalApprover = profile?.role === 'ADMIN' || profile?.role === 'SCHOOL_ADMIN';
   const isVP = profile?.role === 'VICE_PRINCIPAL';
 
   // Phó hiệu trưởng: danh sách các tổ được phân công phụ trách
-  const vpDepartments = departments.filter((d) => userDepts.includes(d.id));
+  const vpDepartments = useMemo(
+    () => departments.filter((d) => userDepts.includes(d.id)),
+    [departments, userDepts]
+  );
 
-  // Filter based on activeTab and department
-  const filteredList = resources.filter((item) => {
-    if (activeTab === 'pending_leader' && item.status !== 'submitted') return false;
-    if (activeTab === 'pending_school' && item.status !== 'pending_school_approval') return false;
-    if (activeTab === 'revision' && item.status !== 'revision_required') return false;
-    if (activeTab === 'approved' && item.status !== 'approved') return false;
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchTitle = item.title?.toLowerCase().includes(q);
-      const matchOwner = item.owner?.full_name?.toLowerCase().includes(q);
-      const matchSubject = item.subject?.name?.toLowerCase().includes(q);
-      if (!matchTitle && !matchOwner && !matchSubject) return false;
-    }
-
+  // Scope resources by selected department / VP assigned departments once
+  const deptScopedResources = useMemo(() => {
     if (selectedDepartment !== 'all') {
-      if (!isResourceInDepartments(item, [selectedDepartment], undefined, departments)) {
-        return false;
-      }
-    } else if (isVP && userDepts.length > 0) {
-      if (!isResourceInDepartments(item, userDepts, undefined, departments)) {
-        return false;
-      }
+      return resources.filter((item) =>
+        isResourceInDepartments(item, [selectedDepartment], undefined, departments)
+      );
+    }
+    if (isVP && userDepts.length > 0) {
+      return resources.filter((item) =>
+        isResourceInDepartments(item, userDepts, undefined, departments)
+      );
+    }
+    return resources;
+  }, [resources, selectedDepartment, isVP, userDepts, departments]);
+
+  // Single-pass tab counts
+  const tabCounts = useMemo(() => {
+    let pending_leader = 0;
+    let pending_school = 0;
+    let revision = 0;
+    let approved = 0;
+
+    for (const r of deptScopedResources) {
+      if (r.status === 'submitted') pending_leader++;
+      else if (r.status === 'pending_school_approval') pending_school++;
+      else if (r.status === 'revision_required') revision++;
+      else if (r.status === 'approved') approved++;
     }
 
-    return true;
-  });
+    return { pending_leader, pending_school, revision, approved };
+  }, [deptScopedResources]);
+
+  // Filter based on activeTab and searchQuery
+  const filteredList = useMemo(() => {
+    const targetStatus =
+      activeTab === 'pending_leader'
+        ? 'submitted'
+        : activeTab === 'pending_school'
+        ? 'pending_school_approval'
+        : activeTab === 'revision'
+        ? 'revision_required'
+        : 'approved';
+
+    const q = searchQuery.trim().toLowerCase();
+
+    return deptScopedResources.filter((item) => {
+      if (item.status !== targetStatus) return false;
+
+      if (q) {
+        const matchTitle = item.title?.toLowerCase().includes(q);
+        const matchOwner = item.owner?.full_name?.toLowerCase().includes(q);
+        const matchSubject = item.subject?.name?.toLowerCase().includes(q);
+        if (!matchTitle && !matchOwner && !matchSubject) return false;
+      }
+
+      return true;
+    });
+  }, [deptScopedResources, activeTab, searchQuery]);
+
+  // Reset pagination on filter changes
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [activeTab, searchQuery, selectedDepartment]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredList.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+
+  const paginatedList = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredList.slice(start, start + PAGE_SIZE);
+  }, [filteredList, safePage]);
 
   const handleOpenAction = (resource: Resource, type: WorkflowActionType) => {
     setActiveResource(resource);
@@ -103,28 +174,36 @@ export function ApprovalPage() {
   const handleConfirmAction = async (action: WorkflowActionType, comment: string) => {
     if (!activeResource || !profile) return;
     try {
+      let updated: Resource | null = null;
       if (action === 'subject_leader_approve') {
-        await resourceService.subjectLeaderApprove(activeResource.id, comment, profile);
+        updated = await resourceService.subjectLeaderApprove(activeResource.id, comment, profile, activeResource);
         toast.success('Tổ trưởng đã duyệt và chuyển tài nguyên lên Ban Giám hiệu.');
       } else if (action === 'subject_leader_revision') {
-        await resourceService.subjectLeaderRevision(activeResource.id, comment, profile);
+        updated = await resourceService.subjectLeaderRevision(activeResource.id, comment, profile, activeResource);
         toast.success('Đã gửi yêu cầu chỉnh sửa đến giáo viên.');
       } else if (action === 'subject_leader_reject') {
-        await resourceService.subjectLeaderReject(activeResource.id, comment, profile);
+        updated = await resourceService.subjectLeaderReject(activeResource.id, comment, profile, activeResource);
         toast.error('Đã từ chối phê duyệt tài nguyên.');
       } else if (action === 'school_approve') {
-        await resourceService.schoolApprove(activeResource.id, comment, profile);
+        updated = await resourceService.schoolApprove(activeResource.id, comment, profile, activeResource);
         toast.success('Ban Giám hiệu đã phê duyệt chính thức tài nguyên!');
       } else if (action === 'school_revision') {
-        await resourceService.schoolRevision(activeResource.id, comment, profile);
+        updated = await resourceService.schoolRevision(activeResource.id, comment, profile, activeResource);
         toast.success('Đã gửi yêu cầu hiệu chỉnh tới giáo viên.');
       } else if (action === 'school_reject') {
-        await resourceService.schoolReject(activeResource.id, comment, profile);
+        updated = await resourceService.schoolReject(activeResource.id, comment, profile, activeResource);
         toast.error('Ban Giám hiệu đã từ chối phê duyệt.');
       }
-      await fetchResources();
+
+      if (updated) {
+        const nextResource = updated;
+        setResources((prev) =>
+          prev.map((r) => (r.id === nextResource.id ? { ...r, ...nextResource } : r))
+        );
+      }
     } catch (e: any) {
       toast.error('Lỗi thực hiện phê duyệt: ' + e.message);
+      throw e;
     }
   };
 
@@ -183,7 +262,7 @@ export function ApprovalPage() {
           <Clock className="w-4 h-4 text-amber-500" />
           Chờ Tổ trưởng thẩm định
           <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-100 text-amber-800 font-bold">
-            {resources.filter((r) => r.status === 'submitted').length}
+            {tabCounts.pending_leader}
           </span>
         </button>
 
@@ -198,7 +277,7 @@ export function ApprovalPage() {
           <ShieldCheck className="w-4 h-4 text-blue-500" />
           Chờ BGH phê duyệt
           <span className="px-2 py-0.5 rounded-full text-[10px] bg-blue-100 text-blue-800 font-bold">
-            {resources.filter((r) => r.status === 'pending_school_approval').length}
+            {tabCounts.pending_school}
           </span>
         </button>
 
@@ -213,7 +292,7 @@ export function ApprovalPage() {
           <AlertCircle className="w-4 h-4 text-orange-500" />
           Cần chỉnh sửa
           <span className="px-2 py-0.5 rounded-full text-[10px] bg-orange-100 text-orange-800 font-bold">
-            {resources.filter((r) => r.status === 'revision_required').length}
+            {tabCounts.revision}
           </span>
         </button>
 
@@ -228,7 +307,7 @@ export function ApprovalPage() {
           <CheckCircle2 className="w-4 h-4 text-emerald-500" />
           Đã phê duyệt chính thức
           <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-100 text-emerald-800 font-bold">
-            {resources.filter((r) => r.status === 'approved').length}
+            {tabCounts.approved}
           </span>
         </button>
       </div>
@@ -297,7 +376,7 @@ export function ApprovalPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {filteredList.map((res) => {
+          {paginatedList.map((res) => {
             const statusInfo = getResourceStatusInfo(res.status);
 
             return (
@@ -397,6 +476,40 @@ export function ApprovalPage() {
               </div>
             );
           })}
+
+          {/* Pagination */}
+          {totalPages > 1 && (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 px-2">
+              <p className="text-xs text-slate-500">
+                Hiển thị <strong className="text-slate-700">{(safePage - 1) * PAGE_SIZE + 1}</strong>–
+                <strong className="text-slate-700">{Math.min(safePage * PAGE_SIZE, filteredList.length)}</strong> /{' '}
+                <strong className="text-slate-700">{filteredList.length}</strong> tài nguyên
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Trang trước
+                </button>
+                <span className="text-xs font-semibold text-slate-600 px-2">
+                  Trang {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  Trang sau
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

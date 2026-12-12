@@ -1,0 +1,383 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator role registry keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["ADMIN"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "ProfilePublic": {
+      "title": "ProfilePublic",
+      "description": "Public school staff profile without PII (email isolated in profiles_private).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "full_name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "avatar_url": { "type": "string", "maxLength": 1000 },
+        "department_id": { "type": "string", "maxLength": 128 },
+        "department_ids": { "type": "array", "description": "Assigned department IDs (max 10)." },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "TEACHER", "SUBJECT_LEADER", "VICE_SUBJECT_LEADER", "SCHOOL_ADMIN", "VICE_PRINCIPAL"]
+        },
+        "status": { "type": "string", "enum": ["active", "inactive", "locked"] },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "full_name", "role", "status", "createdAt", "updatedAt"]
+    },
+    "ProfilePrivate": {
+      "title": "ProfilePrivate",
+      "description": "Private PII record for a school staff profile (owner or admin only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "createdAt", "updatedAt"]
+    },
+    "RoleGrant": {
+      "title": "RoleGrant",
+      "description": "Admin-managed pre-authorized role and department assignment keyed by lowercase email so migrated staff keep exact permissions on Google Sign-In.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 254 },
+        "profile_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "full_name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "TEACHER", "SUBJECT_LEADER", "VICE_SUBJECT_LEADER", "SCHOOL_ADMIN", "VICE_PRINCIPAL"]
+        },
+        "status": { "type": "string", "enum": ["active", "inactive", "locked"] },
+        "department_id": { "type": "string", "maxLength": 128 },
+        "department_ids": { "type": "array", "description": "Assigned department IDs (max 10)." },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "profile_id", "full_name", "role", "status", "updatedAt"]
+    },
+    "Department": {
+      "title": "Department",
+      "description": "School professional department (Tổ chuyên môn).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "leader_id": { "type": "string", "maxLength": 128 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "createdAt", "updatedAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Academic subject catalog entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "code": { "type": "string", "maxLength": 50 },
+        "department_id": { "type": "string", "maxLength": 128 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "createdAt", "updatedAt"]
+    },
+    "Grade": {
+      "title": "Grade",
+      "description": "School grade level (Khối lớp).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "level": { "type": "string", "maxLength": 50 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "createdAt", "updatedAt"]
+    },
+    "ResourceType": {
+      "title": "ResourceType",
+      "description": "Digital learning resource category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "code": { "type": "string", "maxLength": 50 },
+        "description": { "type": "string", "maxLength": 500 },
+        "is_active": { "type": "boolean" },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "is_active", "createdAt", "updatedAt"]
+    },
+    "AcademicYear": {
+      "title": "AcademicYear",
+      "description": "School academic year record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "start_date": { "type": "string", "maxLength": 32 },
+        "end_date": { "type": "string", "maxLength": 32 },
+        "is_active": { "type": "boolean" },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "is_active", "createdAt", "updatedAt"]
+    },
+    "Resource": {
+      "title": "Resource",
+      "description": "Digital teaching resource with two-tier approval workflow.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "public_token": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "owner_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_name": { "type": "string", "maxLength": 150 },
+        "owner_role": { "type": "string", "maxLength": 50 },
+        "teacher_id": { "type": "string", "maxLength": 128 },
+        "department_id": { "type": "string", "maxLength": 128 },
+        "department_name": { "type": "string", "maxLength": 150 },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "subject_name": { "type": "string", "maxLength": 150 },
+        "subject_code": { "type": "string", "maxLength": 50 },
+        "grade_id": { "type": "string", "maxLength": 128 },
+        "grade_name": { "type": "string", "maxLength": 100 },
+        "class_name": { "type": "string", "maxLength": 100 },
+        "school_year": { "type": "string", "maxLength": 64 },
+        "academic_year_id": { "type": "string", "maxLength": 128 },
+        "topic": { "type": "string", "maxLength": 500 },
+        "resource_type": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "resource_url": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "file_name": { "type": "string", "maxLength": 300 },
+        "file_extension": { "type": "string", "maxLength": 32 },
+        "file_size": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "draft",
+            "submitted",
+            "subject_leader_approved",
+            "pending_school_approval",
+            "approved",
+            "rejected",
+            "rejected_by_subject_leader",
+            "rejected_by_school",
+            "revision_required",
+            "archived"
+          ]
+        },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "submitted_at": { "type": "string", "maxLength": 64 },
+        "subject_leader_reviewed_at": { "type": "string", "maxLength": 64 },
+        "subject_leader_reviewed_by": { "type": "string", "maxLength": 128 },
+        "school_reviewed_at": { "type": "string", "maxLength": 64 },
+        "school_reviewed_by": { "type": "string", "maxLength": 128 },
+        "approved_at": { "type": "string", "maxLength": 64 },
+        "approved_by": { "type": "string", "maxLength": 128 },
+        "approver_name": { "type": "string", "maxLength": 150 },
+        "rejection_reason": { "type": "string", "maxLength": 2000 },
+        "archived_at": { "type": "string", "maxLength": 64 },
+        "archived_by": { "type": "string", "maxLength": 128 },
+        "source_type": { "type": "string", "enum": ["manual", "google_form", "google_drive", "api"] },
+        "google_form_submission_id": { "type": "string", "maxLength": 256 },
+        "google_drive_file_id": { "type": "string", "maxLength": 256 },
+        "synced_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "owner_id", "owner_uid", "resource_type", "resource_url", "status", "createdAt", "updatedAt"]
+    },
+    "ApprovalHistory": {
+      "title": "ApprovalHistory",
+      "description": "Immutable append-only approval workflow event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "resource_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "resource_owner_uid": { "type": "string", "maxLength": 128 },
+        "actor_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actor_name": { "type": "string", "maxLength": 150 },
+        "actor_role": { "type": "string", "maxLength": 50 },
+        "action": {
+          "type": "string",
+          "enum": [
+            "submit",
+            "subject_leader_approve",
+            "subject_leader_reject",
+            "school_approve",
+            "school_reject",
+            "request_revision",
+            "resubmit",
+            "archive"
+          ]
+        },
+        "previous_status": { "type": "string", "maxLength": 64 },
+        "new_status": { "type": "string", "maxLength": 64 },
+        "comment": { "type": "string", "maxLength": 2000 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "resource_id", "actor_id", "actor_uid", "action", "previous_status", "new_status", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User-scoped workflow notification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipient_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipient_uid": { "type": "string", "maxLength": 128 },
+        "actor_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resource_id": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "is_read": { "type": "boolean" },
+        "read_at": { "type": "string", "maxLength": 64 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipient_id", "actor_id", "actor_uid", "type", "title", "message", "is_read", "createdAt", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable append-only activity audit record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actor_name": { "type": "string", "maxLength": 150 },
+        "actor_role": { "type": "string", "maxLength": 50 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "entity_type": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "entity_id": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "actor_uid", "action", "entity_type", "createdAt"]
+    },
+    "SavedSearch": {
+      "title": "SavedSearch",
+      "description": "User-private saved resource filter preset.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "filters_json": { "type": "object" },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "owner_uid", "name", "filters_json", "createdAt", "updatedAt"]
+    },
+    "SystemSetting": {
+      "title": "SystemSetting",
+      "description": "Administrative system configuration document.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "value": { "type": "object" },
+        "updated_by": { "type": "string", "maxLength": 128 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["key", "value", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator accounts."
+    },
+    "/profiles_public/{profileId}": {
+      "schema": { "$ref": "#/entities/ProfilePublic" },
+      "description": "Non-PII staff directory profiles (name, role, departments, subject, status)."
+    },
+    "/profiles_private/{profileId}": {
+      "schema": { "$ref": "#/entities/ProfilePrivate" },
+      "description": "Isolated staff PII (email) accessible only to owner or admin."
+    },
+    "/role_grants/{emailId}": {
+      "schema": { "$ref": "#/entities/RoleGrant" },
+      "description": "Admin-managed email-to-role pre-authorization grants readable only by owner email or admin."
+    },
+    "/departments/{departmentId}": {
+      "schema": { "$ref": "#/entities/Department" },
+      "description": "School professional departments (Tổ chuyên môn)."
+    },
+    "/subjects/{subjectId}": {
+      "schema": { "$ref": "#/entities/Subject" },
+      "description": "Academic subjects."
+    },
+    "/grades/{gradeId}": {
+      "schema": { "$ref": "#/entities/Grade" },
+      "description": "Grade levels."
+    },
+    "/resource_types/{typeId}": {
+      "schema": { "$ref": "#/entities/ResourceType" },
+      "description": "Resource type catalog."
+    },
+    "/academic_years/{yearId}": {
+      "schema": { "$ref": "#/entities/AcademicYear" },
+      "description": "Academic year records."
+    },
+    "/resources/{resourceId}": {
+      "schema": { "$ref": "#/entities/Resource" },
+      "description": "Digital learning resources with two-tier approval workflow."
+    },
+    "/approval_history/{historyId}": {
+      "schema": { "$ref": "#/entities/ApprovalHistory" },
+      "description": "Immutable approval history entries."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User-scoped notifications."
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable activity audit logs."
+    },
+    "/saved_searches/{searchId}": {
+      "schema": { "$ref": "#/entities/SavedSearch" },
+      "description": "Private user saved searches."
+    },
+    "/system_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSetting" },
+      "description": "System configuration documents (Google Drive/Form & migration metadata)."
+    }
+  }
+}

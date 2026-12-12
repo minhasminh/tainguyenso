@@ -1,4 +1,12 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import { auth, googleProvider, getFirebaseUserEmail } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { getSupabaseClient, getSupabaseCredentials, ensureSupabaseConfigLoaded } from '../lib/supabase/client';
 import { DEMO_ACCOUNTS, MockDatabaseStore } from '../lib/supabase/mockStore';
 import { userService } from '../services/userService';
@@ -14,7 +22,10 @@ interface AuthContextType {
   role: UserRole | null;
   loading: boolean;
   isLiveSupabase: boolean;
+  firebaseUser: FirebaseUser | null;
+  isFirebaseConnected: boolean;
   signIn: (email: string, password?: string) => Promise<void>;
+  signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   switchDemoRole: (role: UserRole) => Promise<void>;
@@ -31,6 +42,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [role, setRole] = useState<UserRole | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isLiveSupabase, setIsLiveSupabase] = useState<boolean>(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
 
   // Helper to fetch user's full profile
   const fetchProfileForUser = useCallback(async (userId: string, email?: string): Promise<Profile | null> => {
@@ -243,8 +256,77 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     initAuth();
 
+    // Listen to Firebase Auth state changes (Google Sign-In)
+    const unsubscribeFirebase = onAuthStateChanged(auth, async (fbUser) => {
+      if (!mounted) return;
+      setFirebaseUser(fbUser);
+      const fbEmail = getFirebaseUserEmail(fbUser);
+      const isGoogle = Boolean(fbUser?.providerData?.some((p) => p?.providerId === 'google.com'));
+      const connected = Boolean(fbUser && !fbUser.isAnonymous && (fbUser.emailVerified || isGoogle || fbEmail));
+      setIsFirebaseConnected(connected);
+
+      if (connected && fbUser) {
+        try {
+          const existingSchoolProfile = await fetchProfileForUser(fbUser.uid, fbEmail || undefined);
+          const ensured = await firestoreService.ensureFirebaseUserProfile(existingSchoolProfile);
+          if (mounted && ensured) {
+            const resolvedRole: UserRole =
+              ensured.role === 'ADMIN'
+                ? 'ADMIN'
+                : existingSchoolProfile?.role && existingSchoolProfile.role !== 'TEACHER'
+                ? existingSchoolProfile.role
+                : ensured.role;
+            const mergedProfile: Profile = {
+              ...(existingSchoolProfile || {}),
+              ...ensured,
+              role: resolvedRole,
+              email: ensured.email || fbEmail || existingSchoolProfile?.email || null,
+              department_id: ensured.department_id || existingSchoolProfile?.department_id || null,
+              department_ids:
+                ensured.department_ids && ensured.department_ids.length > 0
+                  ? ensured.department_ids
+                  : existingSchoolProfile?.department_ids || [],
+              subject_id: ensured.subject_id || existingSchoolProfile?.subject_id || null,
+              department: existingSchoolProfile?.department || ensured.department,
+              subject: existingSchoolProfile?.subject || ensured.subject,
+            };
+            setUser((prev) => prev || { id: mergedProfile.id, email: mergedProfile.email || fbEmail || undefined });
+            setSession((prev: any) => prev || { user: { id: mergedProfile.id, email: mergedProfile.email || fbEmail } });
+            setProfile((prev) => {
+              if (!prev) return mergedProfile;
+              if (
+                prev.email &&
+                mergedProfile.email &&
+                prev.email.toLowerCase() === mergedProfile.email.toLowerCase() &&
+                prev.role !== mergedProfile.role
+              ) {
+                return mergedProfile;
+              }
+              return prev;
+            });
+            setRole((prev) => {
+              if (!prev) return mergedProfile.role;
+              if (fbEmail === 'ducminh1973@gmail.com' && prev === 'ADMIN') return 'TEACHER';
+              if (fbEmail === 'minhld@hue.edu.vn' && prev !== 'ADMIN') return 'ADMIN';
+              return prev;
+            });
+
+            // Auto-transfer previously created school accounts into Firebase Firestore once when admin connects
+            if (mergedProfile.role === 'ADMIN') {
+              firestoreService.syncLegacyProfilesToFirebase(mergedProfile).catch((e) =>
+                console.warn('[Firebase Auth] Background profile sync warning:', e)
+              );
+            }
+          }
+        } catch (err) {
+          console.warn('[Firebase Auth] Profile bootstrap warning:', err);
+        }
+      }
+    });
+
     return () => {
       mounted = false;
+      unsubscribeFirebase();
     };
   }, [fetchProfileForUser]);
 
@@ -448,6 +530,104 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [fetchProfileForUser]
   );
 
+  // Sign In with Google via Firebase Authentication
+  const signInWithGoogle = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const fbUser = result.user;
+      if (!fbUser || fbUser.isAnonymous) {
+        throw new Error('Không thể xác thực tài khoản Google. Vui lòng thử lại.');
+      }
+
+      const fbEmail = getFirebaseUserEmail(fbUser);
+      setFirebaseUser(fbUser);
+      setIsFirebaseConnected(true);
+
+      const matchedProfile = await fetchProfileForUser(fbUser.uid, fbEmail || undefined);
+      const ensured = await firestoreService.ensureFirebaseUserProfile(matchedProfile);
+
+      const resolvedRole: UserRole =
+        ensured?.role === 'ADMIN'
+          ? 'ADMIN'
+          : matchedProfile?.role && matchedProfile.role !== 'TEACHER'
+          ? matchedProfile.role
+          : ensured?.role || matchedProfile?.role || 'TEACHER';
+
+      const finalProfile: Profile = ensured
+        ? {
+            ...(matchedProfile || {}),
+            ...ensured,
+            role: resolvedRole,
+            email: ensured.email || fbEmail || matchedProfile?.email || null,
+            department_id: ensured.department_id || matchedProfile?.department_id || null,
+            department_ids:
+              ensured.department_ids && ensured.department_ids.length > 0
+                ? ensured.department_ids
+                : matchedProfile?.department_ids || [],
+            subject_id: ensured.subject_id || matchedProfile?.subject_id || null,
+            department: matchedProfile?.department || ensured.department,
+            subject: matchedProfile?.subject || ensured.subject,
+          }
+        : matchedProfile || {
+            id: fbUser.uid,
+            full_name: fbUser.displayName || fbEmail || 'Giáo viên',
+            email: fbEmail || null,
+            avatar_url: fbUser.photoURL,
+            department_id: null,
+            department_ids: [],
+            subject_id: null,
+            role: 'TEACHER',
+            status: 'active',
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+
+      if (finalProfile.status === 'locked' || finalProfile.status === 'inactive') {
+        await firebaseSignOut(auth).catch(() => {});
+        throw new Error('Tài khoản của bạn đã bị khóa hoặc chưa kích hoạt. Vui lòng liên hệ Ban Giám hiệu.');
+      }
+
+      if (finalProfile.role === 'ADMIN') {
+        firestoreService.syncLegacyProfilesToFirebase(finalProfile).catch((e) =>
+          console.warn('[Firebase Auth] Sign-in profile sync warning:', e)
+        );
+      }
+
+      MockDatabaseStore.getInstance().syncProfileFromLive(finalProfile);
+
+      const resolvedEmail = finalProfile.email || fbEmail || undefined;
+      setUser({ id: finalProfile.id, email: resolvedEmail });
+      setProfile(finalProfile);
+      setRole(finalProfile.role);
+      setSession({ user: { id: finalProfile.id, email: resolvedEmail } });
+
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(
+          LOCAL_SESSION_KEY,
+          JSON.stringify({ id: finalProfile.id, email: resolvedEmail })
+        );
+      }
+
+      await auditLogService.logAction(finalProfile.id, 'LOGIN', 'AUTH', finalProfile.id, {
+        email: resolvedEmail,
+        role: finalProfile.role,
+        provider: 'firebase_google',
+      });
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Bạn đã đóng cửa sổ đăng nhập Google.');
+      }
+      if (code === 'auth/popup-blocked') {
+        throw new Error('Trình duyệt đang chặn cửa sổ đăng nhập Google. Vui lòng cho phép popup và thử lại.');
+      }
+      throw err;
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchProfileForUser]);
+
   // Sign out function
   const signOut = useCallback(async () => {
     setLoading(true);
@@ -456,6 +636,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await auditLogService.logAction(user.id, 'LOGOUT', 'AUTH', user.id, {
           email: profile.email,
         });
+      }
+
+      try {
+        await firebaseSignOut(auth);
+      } catch {
+        // ignore if not signed into Firebase
       }
 
       const client = getSupabaseClient();
@@ -467,6 +653,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         localStorage.removeItem(LOCAL_SESSION_KEY);
       }
 
+      setFirebaseUser(null);
+      setIsFirebaseConnected(false);
       setUser(null);
       setSession(null);
       setProfile(null);
@@ -508,7 +696,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         role,
         loading,
         isLiveSupabase,
+        firebaseUser,
+        isFirebaseConnected,
         signIn,
+        signInWithGoogle,
         signOut,
         refreshProfile,
         switchDemoRole,

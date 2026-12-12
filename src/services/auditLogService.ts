@@ -1,5 +1,7 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { ActivityLog, ActivityAction, Profile } from '../types';
 import { formatVietnamDateTime } from '../utils/formatters';
 
@@ -20,6 +22,13 @@ export const auditLogService = {
       pageSize?: number;
     } = {}
   ): Promise<{ data: ActivityLog[]; total: number; page: number; totalPages: number }> {
+    if (isFirebaseAuthenticated()) {
+      const fbLogs = await firestoreService.getActivityLogs(callerProfile, params);
+      if (fbLogs && fbLogs.data.length > 0) {
+        return fbLogs;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -87,6 +96,20 @@ export const auditLogService = {
     resourceId: string,
     callerProfile: Profile | null
   ): Promise<any[]> {
+    if (isFirebaseAuthenticated()) {
+      const fbApprovals = await firestoreService.getApprovalHistory(resourceId, callerProfile);
+      if (fbApprovals && fbApprovals.length > 0) {
+        return fbApprovals.map((a) => ({
+          type: 'APPROVAL',
+          action: a.action,
+          timestamp: a.created_at,
+          actor: a.actor,
+          comment: a.comment,
+          new_status: a.new_status,
+        }));
+      }
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {
@@ -150,6 +173,19 @@ export const auditLogService = {
     metadata: Record<string, any> = {},
     description?: string | null
   ): Promise<void> {
+    if (isFirebaseAuthenticated()) {
+      await firestoreService
+        .addActivityLog({
+          user_id: userId,
+          action,
+          entity_type: entityType,
+          entity_id: entityId,
+          description: description || (metadata?.title ? `${action}: ${metadata.title}` : null),
+        })
+        .catch(() => {});
+      return;
+    }
+
     const client = getSupabaseClient();
     if (client) {
       try {

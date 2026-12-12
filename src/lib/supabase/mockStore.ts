@@ -76,6 +76,18 @@ export interface DemoAccount {
 
 export const DEMO_ACCOUNTS: DemoAccount[] = [
   {
+    id: '1f1d6a06-3d70-45c1-a684-1f45bc9c19b7',
+    email: 'minhld@hue.edu.vn',
+    passwordDescription: 'admin123',
+    full_name: 'Lê Đức Minh',
+    role: 'ADMIN',
+    status: 'active',
+    department_id: null,
+    department_ids: [],
+    subject_id: null,
+    avatar_url: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+  },
+  {
     id: 'a1111111-1111-1111-1111-111111111111',
     email: 'admin@thcs.edu.vn',
     passwordDescription: 'admin123 (demo)',
@@ -197,18 +209,6 @@ export const DEMO_ACCOUNTS: DemoAccount[] = [
     subject_id: 'c1111111-1111-1111-1111-111111111111',
     avatar_url: 'https://images.unsplash.com/photo-1472099645785-5658abf4ff4e?w=150&auto=format&fit=crop&q=80',
   },
-  {
-    id: '1f1d6a06-3d70-45c1-a684-1f45bc9c19b7',
-    email: 'minhld@hue.edu.vn',
-    passwordDescription: 'admin123',
-    full_name: 'Lê Đức Minh',
-    role: 'ADMIN',
-    status: 'active',
-    department_id: null,
-    department_ids: [],
-    subject_id: null,
-    avatar_url: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-  },
 ];
 
 // Initial pre-seeded academic years (Section 17)
@@ -307,9 +307,18 @@ export class MockDatabaseStore {
   private googleFormConfig: GoogleFormConfig = { ...INITIAL_GOOGLE_FORM_CONFIG };
   private resourceSyncLogs: ResourceSyncLog[] = [...INITIAL_SYNC_LOGS];
   private userPasswords: Record<string, string> = {};
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private hasPendingSave = false;
 
   private constructor() {
     this.loadFromStorage();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', () => {
+        if (this.hasPendingSave) {
+          this.flushStorage();
+        }
+      });
+    }
   }
 
   public static getInstance(): MockDatabaseStore {
@@ -644,7 +653,12 @@ export class MockDatabaseStore {
     });
   }
 
-  private saveToStorage() {
+  private flushStorage() {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.hasPendingSave = false;
     try {
       localStorage.setItem(
         LOCAL_STORAGE_KEY,
@@ -669,6 +683,16 @@ export class MockDatabaseStore {
     } catch {
       // Storage unavailable or full
     }
+  }
+
+  private saveToStorage() {
+    this.hasPendingSave = true;
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+    }
+    this.saveTimer = setTimeout(() => {
+      this.flushStorage();
+    }, 250);
   }
 
   // --- LOGGING ---
@@ -3659,18 +3683,34 @@ export class MockDatabaseStore {
   }
 
   /**
-   * Batch sync resources directly from Supabase Cloud with single storage save
+   * Batch sync resources directly from Supabase Cloud in O(N) with single debounced storage save
    */
   public syncResourcesFromLiveBatch(resources: Resource[]): void {
     if (!resources || resources.length === 0) return;
+
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < this.resources.length; i++) {
+      indexById.set(this.resources[i].id, i);
+    }
+
+    const newItems: Resource[] = [];
+    const seenNewIds = new Set<string>();
+
     for (const res of resources) {
-      const idx = this.resources.findIndex((r) => r.id === res.id);
-      if (idx >= 0) {
+      if (!res?.id) continue;
+      const idx = indexById.get(res.id);
+      if (idx !== undefined) {
         this.resources[idx] = { ...this.resources[idx], ...res };
-      } else {
-        this.resources.unshift(res);
+      } else if (!seenNewIds.has(res.id)) {
+        seenNewIds.add(res.id);
+        newItems.push(res);
       }
     }
+
+    if (newItems.length > 0) {
+      this.resources = [...newItems, ...this.resources];
+    }
+
     this.saveToStorage();
   }
 

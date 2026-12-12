@@ -1,5 +1,7 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { Resource, ResourceFilterParams, Profile } from '../types';
 import { realtimeService } from './realtimeService';
 import { auditLogService } from './auditLogService';
@@ -38,6 +40,89 @@ export function sanitizeUuid(val?: string | null): string | null {
   return null;
 }
 
+const RESOURCE_WITH_RELATIONS_SELECT = `
+  *,
+  owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
+  department:departments(id, name),
+  subject:subjects(id, name, code),
+  grade:grades(id, name),
+  approver:profiles!resources_approved_by_fkey(id, full_name)
+`;
+
+async function resolveResourceMeta(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  id: string,
+  currentResource?: Partial<Resource> | null
+): Promise<Partial<Resource> | null> {
+  if (
+    currentResource &&
+    currentResource.status &&
+    currentResource.title !== undefined &&
+    (currentResource.owner_id !== undefined || currentResource.owner?.id) &&
+    (currentResource.department_id !== undefined || currentResource.department !== undefined)
+  ) {
+    return currentResource;
+  }
+
+  const { data } = await client
+    .from('resources')
+    .select('id, title, status, owner_id, department_id, department:departments(id, name)')
+    .eq('id', id)
+    .single();
+
+  return (data as Partial<Resource> | null) || currentResource || null;
+}
+
+function dispatchApprovalSideEffects(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  historyPayload: {
+    resource_id: string;
+    actor_id: string;
+    action: string;
+    previous_status: string;
+    new_status: string;
+    comment: string;
+  },
+  notificationPayload?: {
+    user_id: string;
+    title: string;
+    message: string;
+    type: string;
+    resource_id: string;
+  } | null
+): void {
+  const tasks: PromiseLike<any>[] = [
+    client
+      .from('approval_history')
+      .insert(historyPayload)
+      .then(({ error }) => {
+        if (!error) {
+          realtimeService.broadcastLocalChange('approval_history', 'INSERT', {
+            ...historyPayload,
+            created_at: new Date().toISOString(),
+          });
+        } else {
+          console.warn('Error inserting approval_history:', error.message);
+        }
+      }),
+  ];
+
+  if (notificationPayload) {
+    tasks.push(
+      client
+        .from('notifications')
+        .insert(notificationPayload)
+        .then(({ error }) => {
+          if (error) {
+            console.warn('Error inserting notification:', error.message);
+          }
+        })
+    );
+  }
+
+  void Promise.allSettled(tasks);
+}
+
 export const resourceService = {
   /**
    * Fetch resources with search, filters, pagination and sorting
@@ -47,6 +132,14 @@ export const resourceService = {
     callerProfile: Profile | null,
     params: ResourceFilterParams = {}
   ): Promise<{ data: Resource[]; total: number; page: number; totalPages: number }> {
+    if (isFirebaseAuthenticated()) {
+      const fbResult = await firestoreService.getResources(callerProfile, params);
+      if (fbResult) {
+        MockDatabaseStore.getInstance().syncResourcesFromLiveBatch(fbResult.data);
+        return fbResult;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client) {
       try {
@@ -157,10 +250,8 @@ export const resourceService = {
         const { data, count, error } = await query;
         if (!error && data) {
           const total = typeof count === 'number' ? count : (data?.length || 0);
-          // Sync with local mock store
-          for (const item of data) {
-            MockDatabaseStore.getInstance().syncResourceFromLive(item as Resource);
-          }
+          // Batch sync with local mock store (O(N), debounced storage write)
+          MockDatabaseStore.getInstance().syncResourcesFromLiveBatch(data as Resource[]);
           return {
             data: data as Resource[],
             total,
@@ -184,6 +275,14 @@ export const resourceService = {
    */
   async getMyResources(callerProfile: Profile | null, statusTab: string = 'all'): Promise<Resource[]> {
     if (!callerProfile) return [];
+
+    if (isFirebaseAuthenticated()) {
+      const fbMy = await firestoreService.getMyResources(callerProfile, statusTab);
+      if (fbMy) {
+        MockDatabaseStore.getInstance().syncResourcesFromLiveBatch(fbMy);
+        return fbMy;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
@@ -212,9 +311,7 @@ export const resourceService = {
 
         const { data, error } = await query;
         if (!error && data && data.length > 0) {
-          for (const item of data) {
-            MockDatabaseStore.getInstance().syncResourceFromLive(item as Resource);
-          }
+          MockDatabaseStore.getInstance().syncResourcesFromLiveBatch(data as Resource[]);
           return data as Resource[];
         }
         if (error) {
@@ -232,6 +329,14 @@ export const resourceService = {
    * Fetch single resource by ID with full relations
    */
   async getResourceById(id: string, callerProfile: Profile | null): Promise<Resource> {
+    if (isFirebaseAuthenticated()) {
+      const fbRes = await firestoreService.getResourceById(id);
+      if (fbRes) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbRes);
+        return fbRes;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client) {
       try {
@@ -283,6 +388,35 @@ export const resourceService = {
     }
     if (!rawUrl && input.file_name) {
       rawUrl = `https://drive.google.com/upload/${encodeURIComponent(input.file_name)}`;
+    }
+
+    if (isFirebaseAuthenticated()) {
+      const createdResource = await firestoreService.createResource(
+        {
+          ...input,
+          department_id: input.department_id || callerProfile.department_id || null,
+          resource_url: rawUrl || 'https://drive.google.com',
+          school_year: input.school_year || '2026–2027',
+          resource_type: input.resource_type || 'Học liệu số',
+          status: input.status || 'draft',
+          source_type: input.source_type || 'manual',
+        },
+        callerProfile
+      );
+      MockDatabaseStore.getInstance().syncResourceFromLive(createdResource);
+      void firestoreService
+        .addActivityLog({
+          user_id: callerProfile.id,
+          actor_name: callerProfile.full_name,
+          actor_role: callerProfile.role,
+          action: 'CREATE_RESOURCE',
+          entity_type: 'resource',
+          entity_id: createdResource.id,
+          description: `Tạo mới tài nguyên "${createdResource.title}"`,
+        })
+        .catch(() => {});
+      realtimeService.broadcastLocalChange('resources', 'INSERT', createdResource);
+      return createdResource;
     }
 
     const client = getSupabaseClient();
@@ -345,24 +479,25 @@ export const resourceService = {
           // Sync with local mock store
           MockDatabaseStore.getInstance().syncResourceFromLive(createdResource);
 
-          // If caller is teacher without department in profile, auto-assign this department to profile
-          if (callerProfile.role === 'TEACHER' && !callerProfile.department_id && finalDeptId) {
-            try {
-              await client.from('profiles').update({ department_id: finalDeptId }).eq('id', callerProfile.id);
-              callerProfile.department_id = finalDeptId;
-            } catch {}
-          }
-
-          // Log activity to Supabase
-          try {
-            await client.from('activity_logs').insert({
+          // Non-blocking background profile & activity log updates
+          const bgTasks: PromiseLike<any>[] = [
+            client.from('activity_logs').insert({
               user_id: cleanOwnerId,
               action: 'CREATE_RESOURCE',
               entity_type: 'resource',
               entity_id: createdResource.id,
               metadata: { title: createdResource.title, status: createdResource.status },
-            });
-          } catch {}
+            }),
+          ];
+
+          if (callerProfile.role === 'TEACHER' && !callerProfile.department_id && finalDeptId) {
+            callerProfile.department_id = finalDeptId;
+            bgTasks.push(
+              client.from('profiles').update({ department_id: finalDeptId }).eq('id', callerProfile.id)
+            );
+          }
+
+          void Promise.allSettled(bgTasks);
 
           // Broadcast event for other tabs & realtime
           realtimeService.broadcastLocalChange('resources', 'INSERT', createdResource);
@@ -412,6 +547,26 @@ export const resourceService = {
       return this.submitResource(id, 'Giáo viên nộp thẩm định', callerProfile);
     }
 
+    if (isFirebaseAuthenticated()) {
+      const fbUpdated = await firestoreService.updateResource(id, updates);
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        void firestoreService
+          .addActivityLog({
+            user_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'UPDATE_RESOURCE',
+            entity_type: 'resource',
+            entity_id: id,
+            description: `Cập nhật tài nguyên "${fbUpdated.title}"`,
+          })
+          .catch(() => {});
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        return fbUpdated;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client) {
       // Strip relation objects and read-only timestamps
@@ -458,15 +613,15 @@ export const resourceService = {
         const updatedResource = data as Resource;
         MockDatabaseStore.getInstance().syncResourceFromLive(updatedResource);
 
-        try {
-          await client.from('activity_logs').insert({
+        void Promise.resolve(
+          client.from('activity_logs').insert({
             user_id: callerProfile.id,
             action: 'UPDATE_RESOURCE',
             entity_type: 'resource',
             entity_id: id,
             metadata: { title: updatedResource.title, updates: Object.keys(updates) },
-          });
-        } catch {}
+          })
+        ).catch(() => {});
 
         realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedResource);
         return updatedResource;
@@ -482,6 +637,26 @@ export const resourceService = {
    */
   async deleteResource(id: string, callerProfile: Profile | null): Promise<void> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
+
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.deleteResource(id);
+      try {
+        MockDatabaseStore.getInstance().deleteResource(id, callerProfile);
+      } catch {}
+      void firestoreService
+        .addActivityLog({
+          user_id: callerProfile.id,
+          actor_name: callerProfile.full_name,
+          actor_role: callerProfile.role,
+          action: 'DELETE_RESOURCE',
+          entity_type: 'resource',
+          entity_id: id,
+          description: `Xóa tài nguyên ${id}`,
+        })
+        .catch(() => {});
+      realtimeService.broadcastLocalChange('resources', 'DELETE', { id });
+      return;
+    }
 
     const client = getSupabaseClient();
     if (client) {
@@ -519,6 +694,12 @@ export const resourceService = {
   ): Promise<{ deletedCount: number }> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
 
+    if (isFirebaseAuthenticated()) {
+      await firestoreService.batchDeleteResources(ids);
+      realtimeService.broadcastLocalChange('resources', 'DELETE', { ids });
+      return { deletedCount: ids.length };
+    }
+
     const client = getSupabaseClient();
     if (client) {
       const { error } = await client.from('resources').delete().in('id', ids);
@@ -541,27 +722,64 @@ export const resourceService = {
   /**
    * 1. Teacher submits resource for Subject Leader review
    */
-  async submitResource(id: string, comment: string | undefined, callerProfile: Profile | null): Promise<Resource> {
+  async submitResource(
+    id: string,
+    comment: string | undefined,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
+
+    if (isFirebaseAuthenticated()) {
+      const now = new Date().toISOString();
+      const prevStatus = currentResource?.status || 'draft';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        { status: 'submitted', submitted_at: now, updated_at: now },
+        currentResource
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: prevStatus === 'revision_required' ? 'resubmit' : 'submit',
+            previous_status: prevStatus,
+            new_status: 'submitted',
+            comment: comment || 'Giáo viên nộp thẩm định tài nguyên',
+          }),
+          firestoreService.addActivityLog({
+            user_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'SUBMIT',
+            entity_type: 'resource',
+            entity_id: id,
+            description: `Đã gửi duyệt tài nguyên "${fbUpdated.title}"`,
+          }),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
 
-      // 1. Get current resource
-      const { data: currentRes, error: fetchErr } = await client
-        .from('resources')
-        .select('*')
-        .eq('id', id)
-        .single();
-
-      if (fetchErr || !currentRes) {
+      // 1. Resolve current resource metadata (skip redundant SELECT when caller passes it)
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
+      if (!currentRes) {
         throw new Error('Không tìm thấy tài nguyên để gửi duyệt.');
       }
 
-      const prevStatus = currentRes.status;
+      const prevStatus = currentRes.status || 'draft';
 
-      // 2. Update resource status
+      // 2. Primary DB update
       const { data: updated, error: updateErr } = await client
         .from('resources')
         .update({
@@ -570,97 +788,96 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi nộp duyệt: ${updateErr.message}`);
 
-      // 3. Insert approval history
-      try {
-        await client.from('approval_history').insert({
-          resource_id: id,
-          actor_id: callerProfile.id,
-          action: prevStatus === 'revision_required' ? 'resubmit' : 'submit',
-          previous_status: prevStatus,
-          new_status: 'submitted',
-          comment: comment || 'Giáo viên nộp thẩm định tài nguyên',
-        });
-      } catch (e) {
-        console.warn('Error inserting approval_history:', e);
-      }
+      const updatedRes = updated as Resource;
+      const resourceTitle = updatedRes.title || currentRes.title || '';
+      const targetDeptId = updatedRes.department_id || currentRes.department_id || callerProfile.department_id;
 
-      // 4. Activity Log: SUBMIT
-      try {
-        await auditLogService.logAction(
+      // Sync local cache & broadcast immediately
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      // Run approval_history, audit log, and leader notifications in parallel in the background
+      void Promise.allSettled([
+        client
+          .from('approval_history')
+          .insert({
+            resource_id: id,
+            actor_id: callerProfile.id,
+            action: prevStatus === 'revision_required' ? 'resubmit' : 'submit',
+            previous_status: prevStatus,
+            new_status: 'submitted',
+            comment: comment || 'Giáo viên nộp thẩm định tài nguyên',
+          })
+          .then(({ error }) => {
+            if (!error) {
+              realtimeService.broadcastLocalChange('approval_history', 'INSERT', {
+                resource_id: id,
+                actor_id: callerProfile.id,
+                action: prevStatus === 'revision_required' ? 'resubmit' : 'submit',
+                previous_status: prevStatus,
+                new_status: 'submitted',
+                comment: comment || 'Giáo viên nộp thẩm định tài nguyên',
+                created_at: now,
+              });
+            }
+          }),
+        auditLogService.logAction(
           callerProfile.id,
           'SUBMIT',
           'resource',
           id,
           {
             resource_id: id,
-            title: currentRes.title,
+            title: resourceTitle,
             previous_status: prevStatus,
             new_status: 'submitted',
           },
-          `Đã gửi duyệt tài nguyên "${currentRes.title}"`
-        );
-      } catch (e) {
-        console.warn('Error logging SUBMIT activity:', e);
-      }
-
-      // 5. Find Subject Leader(s) of this department to notify them
-      try {
-        const targetDeptId = currentRes.department_id || callerProfile.department_id;
-        let leadersQuery = client
-          .from('profiles')
-          .select('id, full_name, email')
-          .in('role', ['SUBJECT_LEADER', 'VICE_SUBJECT_LEADER']);
-
-        if (targetDeptId) {
-          leadersQuery = leadersQuery.eq('department_id', targetDeptId);
-        }
-
-        let { data: leaders } = await leadersQuery;
-
-        // If no leaders in department, notify any subject leader in system
-        if (!leaders || leaders.length === 0) {
-          const { data: allLeaders } = await client
+          `Đã gửi duyệt tài nguyên "${resourceTitle}"`
+        ),
+        (async () => {
+          let leadersQuery = client
             .from('profiles')
             .select('id, full_name, email')
             .in('role', ['SUBJECT_LEADER', 'VICE_SUBJECT_LEADER']);
-          leaders = allLeaders || [];
-        }
 
-        if (leaders && leaders.length > 0) {
-          for (const l of leaders) {
-            await notificationService.createNotification(
-              l.id,
-              callerProfile.id,
-              id,
-              'RESOURCE_SUBMITTED',
-              'Tài nguyên mới chờ thẩm định',
-              `Giáo viên ${callerProfile.full_name} đã nộp tài nguyên "${currentRes.title}" chờ bạn thẩm định chuyên môn.`,
-              { resource_id: id }
+          if (targetDeptId) {
+            leadersQuery = leadersQuery.eq('department_id', targetDeptId);
+          }
+
+          let { data: leaders } = await leadersQuery;
+
+          if (!leaders || leaders.length === 0) {
+            const { data: allLeaders } = await client
+              .from('profiles')
+              .select('id, full_name, email')
+              .in('role', ['SUBJECT_LEADER', 'VICE_SUBJECT_LEADER']);
+            leaders = allLeaders || [];
+          }
+
+          if (leaders && leaders.length > 0) {
+            await Promise.allSettled(
+              leaders.map((l) =>
+                notificationService.createNotification(
+                  l.id,
+                  callerProfile.id,
+                  id,
+                  'RESOURCE_SUBMITTED',
+                  'Tài nguyên mới chờ thẩm định',
+                  `Giáo viên ${callerProfile.full_name} đã nộp tài nguyên "${resourceTitle}" chờ bạn thẩm định chuyên môn.`,
+                  { resource_id: id }
+                )
+              )
             );
           }
-        }
-      } catch (err) {
-        console.warn('Error notifying leaders:', err);
-      }
+        })(),
+      ]);
 
-      // Also sync to MockDatabaseStore for local consistency
-      try {
-        MockDatabaseStore.getInstance().submitResource(id, comment, callerProfile);
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().submitResource(id, comment, callerProfile);
@@ -669,14 +886,62 @@ export const resourceService = {
   /**
    * 2. Subject Leader approves and passes to School Admin
    */
-  async subjectLeaderApprove(id: string, comment: string | undefined, callerProfile: Profile | null): Promise<Resource> {
+  async subjectLeaderApprove(
+    id: string,
+    comment: string | undefined,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
+
+    if (isFirebaseAuthenticated()) {
+      const now = new Date().toISOString();
+      const prevStatus = currentResource?.status || 'submitted';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        {
+          status: 'pending_school_approval',
+          subject_leader_reviewed_at: now,
+          subject_leader_reviewed_by: callerProfile.id,
+          updated_at: now,
+        },
+        currentResource
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'subject_leader_approve',
+            previous_status: prevStatus,
+            new_status: 'pending_school_approval',
+            comment: comment || 'Tổ chuyên môn thẩm định đạt yêu cầu, chuyển BGH phê duyệt.',
+          }),
+          fbUpdated.owner_id
+            ? firestoreService.createNotification({
+                recipient_id: fbUpdated.owner_id,
+                recipient_uid: fbUpdated.owner_id,
+                actor_id: callerProfile.id,
+                resource_id: id,
+                type: 'APPROVED',
+                title: 'Tài nguyên đã qua thẩm định Tổ',
+                message: `Tài nguyên "${fbUpdated.title}" đã được Tổ trưởng thông qua và chuyển BGH phê duyệt.`,
+              })
+            : Promise.resolve(),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
-
-      const { data: currentRes } = await client.from('resources').select('*').eq('id', id).single();
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
       const prevStatus = currentRes?.status || 'submitted';
 
       const { data: updated, error: updateErr } = await client
@@ -688,41 +953,40 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi phê duyệt cấp tổ: ${updateErr.message}`);
 
-      try {
-        await client.from('approval_history').insert({
+      const updatedRes = updated as Resource;
+      const ownerId = updatedRes.owner_id || currentRes?.owner_id;
+      const title = updatedRes.title || currentRes?.title || '';
+
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      dispatchApprovalSideEffects(
+        client,
+        {
           resource_id: id,
           actor_id: callerProfile.id,
           action: 'subject_leader_approve',
           previous_status: prevStatus,
           new_status: 'pending_school_approval',
           comment: comment || 'Tổ chuyên môn thẩm định đạt yêu cầu, chuyển BGH phê duyệt.',
-        });
+        },
+        ownerId
+          ? {
+              user_id: ownerId,
+              title: 'Tài nguyên đã qua thẩm định Tổ',
+              message: `Tài nguyên "${title}" đã được Tổ trưởng thông qua và chuyển BGH phê duyệt.`,
+              type: 'APPROVED',
+              resource_id: id,
+            }
+          : null
+      );
 
-        // Notify Teacher and School Admins
-        if (currentRes?.owner_id) {
-          await client.from('notifications').insert({
-            user_id: currentRes.owner_id,
-            title: 'Tài nguyên đã qua thẩm định Tổ',
-            message: `Tài nguyên "${currentRes.title}" đã được Tổ trưởng thông qua và chuyển BGH phê duyệt.`,
-            type: 'APPROVED',
-            resource_id: id,
-          });
-        }
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().subjectLeaderApprove(id, comment, callerProfile);
@@ -731,14 +995,64 @@ export const resourceService = {
   /**
    * 3. Subject Leader requests revision
    */
-  async subjectLeaderRevision(id: string, comment: string, callerProfile: Profile | null): Promise<Resource> {
+  async subjectLeaderRevision(
+    id: string,
+    comment: string,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
     if (!comment?.trim()) throw new Error('Vui lòng nhập lý do và yêu cầu chỉnh sửa.');
+
+    if (isFirebaseAuthenticated()) {
+      const now = new Date().toISOString();
+      const prevStatus = currentResource?.status || 'submitted';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        {
+          status: 'revision_required',
+          rejection_reason: comment.trim(),
+          subject_leader_reviewed_at: now,
+          subject_leader_reviewed_by: callerProfile.id,
+          updated_at: now,
+        },
+        currentResource
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'request_revision',
+            previous_status: prevStatus,
+            new_status: 'revision_required',
+            comment: comment.trim(),
+          }),
+          fbUpdated.owner_id
+            ? firestoreService.createNotification({
+                recipient_id: fbUpdated.owner_id,
+                recipient_uid: fbUpdated.owner_id,
+                actor_id: callerProfile.id,
+                resource_id: id,
+                type: 'REVISION_REQUIRED',
+                title: 'Yêu cầu chỉnh sửa tài nguyên',
+                message: `Tổ trưởng yêu cầu chỉnh sửa tài nguyên "${fbUpdated.title}": ${comment.trim()}`,
+              })
+            : Promise.resolve(),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
-      const { data: currentRes } = await client.from('resources').select('*').eq('id', id).single();
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
       const prevStatus = currentRes?.status || 'submitted';
 
       const { data: updated, error: updateErr } = await client
@@ -751,40 +1065,40 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi yêu cầu sửa: ${updateErr.message}`);
 
-      try {
-        await client.from('approval_history').insert({
+      const updatedRes = updated as Resource;
+      const ownerId = updatedRes.owner_id || currentRes?.owner_id;
+      const title = updatedRes.title || currentRes?.title || '';
+
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      dispatchApprovalSideEffects(
+        client,
+        {
           resource_id: id,
           actor_id: callerProfile.id,
           action: 'request_revision',
           previous_status: prevStatus,
           new_status: 'revision_required',
           comment: comment.trim(),
-        });
+        },
+        ownerId
+          ? {
+              user_id: ownerId,
+              title: 'Yêu cầu chỉnh sửa tài nguyên',
+              message: `Tổ trưởng yêu cầu chỉnh sửa tài nguyên "${title}": ${comment.trim()}`,
+              type: 'REVISION_REQUIRED',
+              resource_id: id,
+            }
+          : null
+      );
 
-        if (currentRes?.owner_id) {
-          await client.from('notifications').insert({
-            user_id: currentRes.owner_id,
-            title: 'Yêu cầu chỉnh sửa tài nguyên',
-            message: `Tổ trưởng yêu cầu chỉnh sửa tài nguyên "${currentRes.title}": ${comment.trim()}`,
-            type: 'REVISION_REQUIRED',
-            resource_id: id,
-          });
-        }
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().subjectLeaderRevision(id, comment, callerProfile);
@@ -793,14 +1107,64 @@ export const resourceService = {
   /**
    * 4. Subject Leader rejects resource
    */
-  async subjectLeaderReject(id: string, comment: string, callerProfile: Profile | null): Promise<Resource> {
+  async subjectLeaderReject(
+    id: string,
+    comment: string,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
     if (!comment?.trim()) throw new Error('Vui lòng nhập lý do từ chối.');
+
+    if (isFirebaseAuthenticated()) {
+      const now = new Date().toISOString();
+      const prevStatus = currentResource?.status || 'submitted';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        {
+          status: 'rejected_by_subject_leader',
+          rejection_reason: comment.trim(),
+          subject_leader_reviewed_at: now,
+          subject_leader_reviewed_by: callerProfile.id,
+          updated_at: now,
+        },
+        currentResource
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'subject_leader_reject',
+            previous_status: prevStatus,
+            new_status: 'rejected_by_subject_leader',
+            comment: comment.trim(),
+          }),
+          fbUpdated.owner_id
+            ? firestoreService.createNotification({
+                recipient_id: fbUpdated.owner_id,
+                recipient_uid: fbUpdated.owner_id,
+                actor_id: callerProfile.id,
+                resource_id: id,
+                type: 'REJECTED',
+                title: 'Tài nguyên bị Tổ trưởng từ chối',
+                message: `Tài nguyên "${fbUpdated.title}" bị từ chối: ${comment.trim()}`,
+              })
+            : Promise.resolve(),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
-      const { data: currentRes } = await client.from('resources').select('*').eq('id', id).single();
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
       const prevStatus = currentRes?.status || 'submitted';
 
       const { data: updated, error: updateErr } = await client
@@ -813,40 +1177,40 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi từ chối: ${updateErr.message}`);
 
-      try {
-        await client.from('approval_history').insert({
+      const updatedRes = updated as Resource;
+      const ownerId = updatedRes.owner_id || currentRes?.owner_id;
+      const title = updatedRes.title || currentRes?.title || '';
+
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      dispatchApprovalSideEffects(
+        client,
+        {
           resource_id: id,
           actor_id: callerProfile.id,
           action: 'subject_leader_reject',
           previous_status: prevStatus,
           new_status: 'rejected_by_subject_leader',
           comment: comment.trim(),
-        });
+        },
+        ownerId
+          ? {
+              user_id: ownerId,
+              title: 'Tài nguyên bị Tổ trưởng từ chối',
+              message: `Tài nguyên "${title}" bị từ chối: ${comment.trim()}`,
+              type: 'REJECTED',
+              resource_id: id,
+            }
+          : null
+      );
 
-        if (currentRes?.owner_id) {
-          await client.from('notifications').insert({
-            user_id: currentRes.owner_id,
-            title: 'Tài nguyên bị Tổ trưởng từ chối',
-            message: `Tài nguyên "${currentRes.title}" bị từ chối: ${comment.trim()}`,
-            type: 'REJECTED',
-            resource_id: id,
-          });
-        }
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().subjectLeaderReject(id, comment, callerProfile);
@@ -855,13 +1219,72 @@ export const resourceService = {
   /**
    * 5. School Admin (BGH) final approves resource
    */
-  async schoolApprove(id: string, comment: string | undefined, callerProfile: Profile | null): Promise<Resource> {
+  async schoolApprove(
+    id: string,
+    comment: string | undefined,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
+
+    if (isFirebaseAuthenticated()) {
+      const targetMeta = currentResource || (await firestoreService.getResourceById(id));
+      if (callerProfile.role === 'VICE_PRINCIPAL' && targetMeta) {
+        const userDepts = getUserDepartmentIds(callerProfile);
+        if (!isResourceInDepartments(targetMeta, userDepts)) {
+          throw new Error('RLS: Phó hiệu trưởng chỉ có thẩm quyền phê duyệt sản phẩm thuộc các tổ chuyên môn được phân công phụ trách.');
+        }
+      }
+      const now = new Date().toISOString();
+      const prevStatus = targetMeta?.status || 'pending_school_approval';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        {
+          status: 'approved',
+          approved_at: now,
+          approved_by: callerProfile.id,
+          approver: { id: callerProfile.id, full_name: callerProfile.full_name },
+          school_reviewed_at: now,
+          school_reviewed_by: callerProfile.id,
+          updated_at: now,
+        },
+        targetMeta
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'school_approve',
+            previous_status: prevStatus,
+            new_status: 'approved',
+            comment: comment || 'Ban Giám hiệu phê duyệt chính thức phát hành tài nguyên.',
+          }),
+          fbUpdated.owner_id
+            ? firestoreService.createNotification({
+                recipient_id: fbUpdated.owner_id,
+                recipient_uid: fbUpdated.owner_id,
+                actor_id: callerProfile.id,
+                resource_id: id,
+                type: 'APPROVED',
+                title: 'Chúc mừng! Tài nguyên đã được phê duyệt',
+                message: `Tài nguyên "${fbUpdated.title}" đã được Ban Giám hiệu chính thức phê duyệt đưa vào kho tài nguyên số toàn trường.`,
+              })
+            : Promise.resolve(),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
-      const { data: currentRes } = await client.from('resources').select('*').eq('id', id).single();
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
       const prevStatus = currentRes?.status || 'pending_school_approval';
 
       if (callerProfile.role === 'VICE_PRINCIPAL') {
@@ -882,41 +1305,40 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name),
-          approver:profiles!resources_approved_by_fkey(id, full_name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi phê duyệt BGH: ${updateErr.message}`);
 
-      try {
-        await client.from('approval_history').insert({
+      const updatedRes = updated as Resource;
+      const ownerId = updatedRes.owner_id || currentRes?.owner_id;
+      const title = updatedRes.title || currentRes?.title || '';
+
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      dispatchApprovalSideEffects(
+        client,
+        {
           resource_id: id,
           actor_id: callerProfile.id,
           action: 'school_approve',
           previous_status: prevStatus,
           new_status: 'approved',
           comment: comment || 'Ban Giám hiệu phê duyệt chính thức phát hành tài nguyên.',
-        });
+        },
+        ownerId
+          ? {
+              user_id: ownerId,
+              title: 'Chúc mừng! Tài nguyên đã được phê duyệt',
+              message: `Tài nguyên "${title}" đã được Ban Giám hiệu chính thức phê duyệt đưa vào kho tài nguyên số toàn trường.`,
+              type: 'APPROVED',
+              resource_id: id,
+            }
+          : null
+      );
 
-        if (currentRes?.owner_id) {
-          await client.from('notifications').insert({
-            user_id: currentRes.owner_id,
-            title: 'Chúc mừng! Tài nguyên đã được phê duyệt',
-            message: `Tài nguyên "${currentRes.title}" đã được Ban Giám hiệu chính thức phê duyệt đưa vào kho tài nguyên số toàn trường.`,
-            type: 'APPROVED',
-            resource_id: id,
-          });
-        }
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().schoolApprove(id, comment, callerProfile);
@@ -925,14 +1347,71 @@ export const resourceService = {
   /**
    * 6. School Admin requests revision
    */
-  async schoolRevision(id: string, comment: string, callerProfile: Profile | null): Promise<Resource> {
+  async schoolRevision(
+    id: string,
+    comment: string,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
     if (!comment?.trim()) throw new Error('Vui lòng nhập lý do và yêu cầu chỉnh sửa từ BGH.');
+
+    if (isFirebaseAuthenticated()) {
+      const targetMeta = currentResource || (await firestoreService.getResourceById(id));
+      if (callerProfile.role === 'VICE_PRINCIPAL' && targetMeta) {
+        const userDepts = getUserDepartmentIds(callerProfile);
+        if (!isResourceInDepartments(targetMeta, userDepts)) {
+          throw new Error('RLS: Phó hiệu trưởng chỉ có thẩm quyền yêu cầu chỉnh sửa sản phẩm thuộc các tổ chuyên môn được phân công phụ trách.');
+        }
+      }
+      const now = new Date().toISOString();
+      const prevStatus = targetMeta?.status || 'pending_school_approval';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        {
+          status: 'revision_required',
+          rejection_reason: comment.trim(),
+          school_reviewed_at: now,
+          school_reviewed_by: callerProfile.id,
+          updated_at: now,
+        },
+        targetMeta
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'request_revision',
+            previous_status: prevStatus,
+            new_status: 'revision_required',
+            comment: comment.trim(),
+          }),
+          fbUpdated.owner_id
+            ? firestoreService.createNotification({
+                recipient_id: fbUpdated.owner_id,
+                recipient_uid: fbUpdated.owner_id,
+                actor_id: callerProfile.id,
+                resource_id: id,
+                type: 'REVISION_REQUIRED',
+                title: 'BGH yêu cầu hoàn thiện tài nguyên',
+                message: `Ban Giám hiệu yêu cầu chỉnh sửa tài nguyên "${fbUpdated.title}": ${comment.trim()}`,
+              })
+            : Promise.resolve(),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
-      const { data: currentRes } = await client.from('resources').select('*').eq('id', id).single();
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
       const prevStatus = currentRes?.status || 'pending_school_approval';
 
       if (callerProfile.role === 'VICE_PRINCIPAL') {
@@ -952,40 +1431,40 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi yêu cầu sửa: ${updateErr.message}`);
 
-      try {
-        await client.from('approval_history').insert({
+      const updatedRes = updated as Resource;
+      const ownerId = updatedRes.owner_id || currentRes?.owner_id;
+      const title = updatedRes.title || currentRes?.title || '';
+
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      dispatchApprovalSideEffects(
+        client,
+        {
           resource_id: id,
           actor_id: callerProfile.id,
           action: 'request_revision',
           previous_status: prevStatus,
           new_status: 'revision_required',
           comment: comment.trim(),
-        });
+        },
+        ownerId
+          ? {
+              user_id: ownerId,
+              title: 'BGH yêu cầu hoàn thiện tài nguyên',
+              message: `Ban Giám hiệu yêu cầu chỉnh sửa tài nguyên "${title}": ${comment.trim()}`,
+              type: 'REVISION_REQUIRED',
+              resource_id: id,
+            }
+          : null
+      );
 
-        if (currentRes?.owner_id) {
-          await client.from('notifications').insert({
-            user_id: currentRes.owner_id,
-            title: 'BGH yêu cầu hoàn thiện tài nguyên',
-            message: `Ban Giám hiệu yêu cầu chỉnh sửa tài nguyên "${currentRes.title}": ${comment.trim()}`,
-            type: 'REVISION_REQUIRED',
-            resource_id: id,
-          });
-        }
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().schoolRevision(id, comment, callerProfile);
@@ -994,14 +1473,71 @@ export const resourceService = {
   /**
    * 7. School Admin rejects resource
    */
-  async schoolReject(id: string, comment: string, callerProfile: Profile | null): Promise<Resource> {
+  async schoolReject(
+    id: string,
+    comment: string,
+    callerProfile: Profile | null,
+    currentResource?: Partial<Resource>
+  ): Promise<Resource> {
     if (!callerProfile) throw new Error('Chưa đăng nhập.');
     if (!comment?.trim()) throw new Error('Vui lòng nhập lý do từ chối từ BGH.');
+
+    if (isFirebaseAuthenticated()) {
+      const targetMeta = currentResource || (await firestoreService.getResourceById(id));
+      if (callerProfile.role === 'VICE_PRINCIPAL' && targetMeta) {
+        const userDepts = getUserDepartmentIds(callerProfile);
+        if (!isResourceInDepartments(targetMeta, userDepts)) {
+          throw new Error('RLS: Phó hiệu trưởng chỉ có thẩm quyền từ chối phê duyệt sản phẩm thuộc các tổ chuyên môn được phân công phụ trách.');
+        }
+      }
+      const now = new Date().toISOString();
+      const prevStatus = targetMeta?.status || 'pending_school_approval';
+      const fbUpdated = await firestoreService.updateResource(
+        id,
+        {
+          status: 'rejected_by_school',
+          rejection_reason: comment.trim(),
+          school_reviewed_at: now,
+          school_reviewed_by: callerProfile.id,
+          updated_at: now,
+        },
+        targetMeta
+      );
+      if (fbUpdated) {
+        MockDatabaseStore.getInstance().syncResourceFromLive(fbUpdated);
+        realtimeService.broadcastLocalChange('resources', 'UPDATE', fbUpdated);
+        void Promise.allSettled([
+          firestoreService.addApprovalHistory({
+            resource_id: id,
+            resource_owner_uid: fbUpdated.owner_id,
+            actor_id: callerProfile.id,
+            actor_name: callerProfile.full_name,
+            actor_role: callerProfile.role,
+            action: 'school_reject',
+            previous_status: prevStatus,
+            new_status: 'rejected_by_school',
+            comment: comment.trim(),
+          }),
+          fbUpdated.owner_id
+            ? firestoreService.createNotification({
+                recipient_id: fbUpdated.owner_id,
+                recipient_uid: fbUpdated.owner_id,
+                actor_id: callerProfile.id,
+                resource_id: id,
+                type: 'REJECTED',
+                title: 'Tài nguyên bị BGH từ chối',
+                message: `Tài nguyên "${fbUpdated.title}" bị Ban Giám hiệu từ chối: ${comment.trim()}`,
+              })
+            : Promise.resolve(),
+        ]);
+        return fbUpdated;
+      }
+    }
 
     const client = getSupabaseClient();
     if (client) {
       const now = new Date().toISOString();
-      const { data: currentRes } = await client.from('resources').select('*').eq('id', id).single();
+      const currentRes = await resolveResourceMeta(client, id, currentResource);
       const prevStatus = currentRes?.status || 'pending_school_approval';
 
       if (callerProfile.role === 'VICE_PRINCIPAL') {
@@ -1021,40 +1557,40 @@ export const resourceService = {
           updated_at: now,
         })
         .eq('id', id)
-        .select(`
-          *,
-          owner:profiles!resources_owner_id_fkey(id, full_name, email, role),
-          department:departments(id, name),
-          subject:subjects(id, name, code),
-          grade:grades(id, name)
-        `)
+        .select(RESOURCE_WITH_RELATIONS_SELECT)
         .single();
 
       if (updateErr) throw new Error(`Lỗi từ chối: ${updateErr.message}`);
 
-      try {
-        await client.from('approval_history').insert({
+      const updatedRes = updated as Resource;
+      const ownerId = updatedRes.owner_id || currentRes?.owner_id;
+      const title = updatedRes.title || currentRes?.title || '';
+
+      MockDatabaseStore.getInstance().syncResourceFromLive(updatedRes);
+      realtimeService.broadcastLocalChange('resources', 'UPDATE', updatedRes);
+
+      dispatchApprovalSideEffects(
+        client,
+        {
           resource_id: id,
           actor_id: callerProfile.id,
           action: 'school_reject',
           previous_status: prevStatus,
           new_status: 'rejected_by_school',
           comment: comment.trim(),
-        });
+        },
+        ownerId
+          ? {
+              user_id: ownerId,
+              title: 'Tài nguyên bị BGH từ chối',
+              message: `Tài nguyên "${title}" bị Ban Giám hiệu từ chối: ${comment.trim()}`,
+              type: 'REJECTED',
+              resource_id: id,
+            }
+          : null
+      );
 
-        if (currentRes?.owner_id) {
-          await client.from('notifications').insert({
-            user_id: currentRes.owner_id,
-            title: 'Tài nguyên bị BGH từ chối',
-            message: `Tài nguyên "${currentRes.title}" bị Ban Giám hiệu từ chối: ${comment.trim()}`,
-            type: 'REJECTED',
-            resource_id: id,
-          });
-        }
-      } catch {}
-
-      realtimeService.broadcastLocalChange('resources', 'UPDATE', updated);
-      return updated as Resource;
+      return updatedRes;
     }
 
     return MockDatabaseStore.getInstance().schoolReject(id, comment, callerProfile);
@@ -1248,6 +1784,11 @@ export const resourceService = {
    */
   async getResourceByPublicToken(token: string): Promise<Resource | null> {
     if (!token) return null;
+    const fbPublic = await firestoreService.getResourceByPublicToken(token);
+    if (fbPublic) {
+      return fbPublic;
+    }
+
     const client = getSupabaseClient();
     if (client) {
       try {

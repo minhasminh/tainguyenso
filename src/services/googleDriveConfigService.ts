@@ -1,9 +1,18 @@
 import { getSupabaseClient } from '../lib/supabase/client';
 import { MockDatabaseStore } from '../lib/supabase/mockStore';
+import { isFirebaseAuthenticated } from '../lib/firebase/client';
+import { firestoreService } from '../lib/firebase/firestoreService';
 import { GoogleDriveConfig, Profile } from '../types';
 
 export const googleDriveConfigService = {
   async getConfig(callerProfile?: Profile | null): Promise<GoogleDriveConfig> {
+    if (isFirebaseAuthenticated()) {
+      const fbConfig = await firestoreService.getGoogleDriveConfig();
+      if (fbConfig) {
+        return fbConfig;
+      }
+    }
+
     const client = getSupabaseClient();
     if (client) {
       try {
@@ -28,6 +37,13 @@ export const googleDriveConfigService = {
     updates: Partial<GoogleDriveConfig>,
     callerProfile: Profile | null
   ): Promise<GoogleDriveConfig> {
+    if (isFirebaseAuthenticated()) {
+      const current = (await firestoreService.getGoogleDriveConfig()) || MockDatabaseStore.getInstance().getGoogleDriveConfig();
+      const merged: GoogleDriveConfig = { ...current, ...updates };
+      await firestoreService.setSystemSetting('google_drive_config', merged, callerProfile?.id || null);
+      return merged;
+    }
+
     const client = getSupabaseClient();
     if (client && callerProfile) {
       try {

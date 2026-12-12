@@ -64,6 +64,30 @@ export class ErrorBoundary extends Component<Props, State> {
 
       const { error, errorInfo, showDetails } = this.state;
 
+      let firestoreFriendlyMessage: string | null = null;
+      let firestoreTitle: string | null = null;
+      if (error?.message && error.message.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(error.message);
+          if (parsed && typeof parsed.error === 'string' && 'operationType' in parsed) {
+            const lower = parsed.error.toLowerCase();
+            if (lower.includes('resource-exhausted') || lower.includes('quota')) {
+              firestoreTitle = 'Hệ thống Firebase tạm thời vượt hạn mức truy vấn';
+              firestoreFriendlyMessage =
+                'Dịch vụ lưu trữ Firebase Firestore đang tạm chạm ngưỡng truy vấn miễn phí. Vui lòng thử lại sau ít phút hoặc kiểm tra gói Firebase của dự án.';
+            } else if (lower.includes('permission') || lower.includes('insufficient')) {
+              firestoreTitle = 'Không đủ quyền truy cập dữ liệu Firebase';
+              firestoreFriendlyMessage = `Tài khoản hiện tại không được phép thực hiện thao tác "${parsed.operationType}" trên dữ liệu "${parsed.path || 'Firestore'}". Vui lòng đăng nhập lại bằng tài khoản Google đã được phân quyền.`;
+            } else {
+              firestoreTitle = 'Lỗi đồng bộ dữ liệu Firebase Firestore';
+              firestoreFriendlyMessage = `Không thể hoàn tất thao tác trên Firebase Firestore (${parsed.error}). Vui lòng tải lại trang và thử lại.`;
+            }
+          }
+        } catch {
+          // Not a FirestoreErrorInfo JSON payload
+        }
+      }
+
       return (
         <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-6 font-sans">
           <div className="max-w-xl w-full bg-white rounded-2xl border border-slate-200/90 shadow-xl p-6 sm:p-8 text-center animate-in fade-in zoom-in-95 duration-200">
@@ -73,12 +97,12 @@ export class ErrorBoundary extends Component<Props, State> {
             </div>
 
             <h1 className="text-xl font-bold text-slate-900 mb-2">
-              Đã xảy ra sự cố không mong muốn
+              {firestoreTitle || 'Đã xảy ra sự cố không mong muốn'}
             </h1>
 
             <p className="text-xs sm:text-sm text-slate-600 mb-6 leading-relaxed">
-              Ứng dụng Quản lý Tài nguyên số gặp lỗi trong quá trình xử lý giao diện.
-              Dữ liệu của bạn không bị ảnh hưởng. Bạn có thể thử tải lại trang hoặc kiểm tra cấu hình hệ thống.
+              {firestoreFriendlyMessage ||
+                'Ứng dụng Quản lý Tài nguyên số gặp lỗi trong quá trình xử lý giao diện. Dữ liệu của bạn không bị ảnh hưởng. Bạn có thể thử tải lại trang hoặc kiểm tra cấu hình hệ thống.'}
             </p>
 
             {/* Action buttons */}
