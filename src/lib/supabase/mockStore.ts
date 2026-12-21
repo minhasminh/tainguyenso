@@ -138,76 +138,16 @@ export const DEMO_ACCOUNTS: DemoAccount[] = [
     avatar_url: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
   },
   {
-    id: 'a3333333-3333-3333-3333-333333333334',
-    email: 'topho.toan@thcs.edu.vn',
-    passwordDescription: 'topho123 (demo)',
-    full_name: 'Trần Thị Mai (Tổ phó Toán - Tin)',
-    role: 'VICE_SUBJECT_LEADER',
-    status: 'active',
-    department_id: 'd1111111-1111-1111-1111-111111111111',
-    department_ids: ['d1111111-1111-1111-1111-111111111111'],
-    subject_id: 'c1111111-1111-1111-1111-111111111111',
-    avatar_url: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'a4444444-4444-4444-4444-444444444444',
-    email: 'totruong.van@thcs.edu.vn',
-    passwordDescription: 'totruong123 (demo)',
-    full_name: 'Phạm Thu Hà (Tổ trưởng Ngữ văn)',
-    role: 'SUBJECT_LEADER',
-    status: 'active',
-    department_id: 'd2222222-2222-2222-2222-222222222222',
-    department_ids: ['d2222222-2222-2222-2222-222222222222'],
-    subject_id: 'c3333333-3333-3333-3333-333333333333',
-    avatar_url: 'https://images.unsplash.com/photo-1580489944761-15a19d654956?w=150&auto=format&fit=crop&q=80',
-  },
-  {
     id: 'a5555555-5555-5555-5555-555555555555',
     email: 'ducminh1973@gmail.com',
     passwordDescription: 'giaovien123 (demo)',
-    full_name: 'Vũ Đức Minh (Giáo viên Tin học)',
+    full_name: 'Lê Đức Minh',
     role: 'TEACHER',
     status: 'active',
     department_id: 'd1111111-1111-1111-1111-111111111111',
     department_ids: ['d1111111-1111-1111-1111-111111111111'],
     subject_id: 'c2222222-2222-2222-2222-222222222222',
-    avatar_url: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'a6666666-6666-6666-6666-666666666666',
-    email: 'giaovien.toan@thcs.edu.vn',
-    passwordDescription: 'giaovien123 (demo)',
-    full_name: 'Đặng Ngọc Mai (Giáo viên Toán)',
-    role: 'TEACHER',
-    status: 'active',
-    department_id: 'd1111111-1111-1111-1111-111111111111',
-    department_ids: ['d1111111-1111-1111-1111-111111111111'],
-    subject_id: 'c1111111-1111-1111-1111-111111111111',
-    avatar_url: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'a7777777-7777-7777-7777-777777777777',
-    email: 'giaovien.van@thcs.edu.vn',
-    passwordDescription: 'giaovien123 (demo)',
-    full_name: 'Hoàng Quốc Việt (Giáo viên Ngữ văn)',
-    role: 'TEACHER',
-    status: 'active',
-    department_id: 'd2222222-2222-2222-2222-222222222222',
-    department_ids: ['d2222222-2222-2222-2222-222222222222'],
-    subject_id: 'c3333333-3333-3333-3333-333333333333',
-    avatar_url: 'https://images.unsplash.com/photo-1492562080023-ab3db95bfbce?w=150&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'a8888888-8888-8888-8888-888888888888',
-    email: 'giaovien.khoa@thcs.edu.vn',
-    passwordDescription: 'giaovien123 (demo)',
-    full_name: 'Ngô Bảo Châu (Tài khoản bị khóa)',
-    role: 'TEACHER',
-    status: 'locked',
-    department_id: 'd1111111-1111-1111-1111-111111111111',
-    department_ids: ['d1111111-1111-1111-1111-111111111111'],
-    subject_id: 'c1111111-1111-1111-1111-111111111111',
-    avatar_url: 'https://images.unsplash.com/photo-1472099645785-5658abf4ff4e?w=150&auto=format&fit=crop&q=80',
+    avatar_url: 'https://6aca27027d990bca6540ad47.imgix.net/sandbox/Anh%20the.jpg',
   },
 ];
 
@@ -514,18 +454,50 @@ export class MockDatabaseStore {
           }
         }
 
-        // Always ensure Thầy Vũ Đức Minh (ducminh1973@gmail.com) is seeded with active profile & default passwords
+        // Always unify & deduplicate Lê Đức Minh (ducminh1973@gmail.com) into one canonical account
         this.userPasswords['ducminh1973@gmail.com'] = 'giaovien123';
         this.userPasswords['giaovien.tin@thcs.edu.vn'] = 'giaovien123';
         this.userPasswords['a5555555-5555-5555-5555-555555555555'] = 'giaovien123';
         this.userPasswords['u5555555-5555-5555-5555-555555555555'] = 'giaovien123';
 
-        const minhProf = this.profiles.find(
-          (p) => p.id === 'a5555555-5555-5555-5555-555555555555' || p.id === 'u5555555-5555-5555-5555-555555555555' || p.email?.toLowerCase() === 'giaovien.tin@thcs.edu.vn' || p.email?.toLowerCase() === 'ducminh1973@gmail.com'
+        const canonicalMinhId = 'a5555555-5555-5555-5555-555555555555';
+        const minhMatches = this.profiles.filter(
+          (p) =>
+            p.id === canonicalMinhId ||
+            p.id === 'u5555555-5555-5555-5555-555555555555' ||
+            p.email?.toLowerCase().trim() === 'giaovien.tin@thcs.edu.vn' ||
+            p.email?.toLowerCase().trim() === 'ducminh1973@gmail.com'
         );
-        if (minhProf) {
-          minhProf.email = 'ducminh1973@gmail.com';
-          minhProf.status = 'active';
+        if (minhMatches.length > 0) {
+          const primaryMinh =
+            minhMatches.find((p) => p.id === canonicalMinhId) || minhMatches[0];
+          const duplicateMinhIds = new Set(
+            minhMatches.filter((p) => p !== primaryMinh).map((p) => p.id)
+          );
+          if (primaryMinh.id !== canonicalMinhId) {
+            duplicateMinhIds.add(primaryMinh.id);
+          }
+          primaryMinh.id = canonicalMinhId;
+          primaryMinh.full_name = 'Lê Đức Minh';
+          primaryMinh.email = 'ducminh1973@gmail.com';
+          primaryMinh.role = 'TEACHER';
+          primaryMinh.status = 'active';
+          primaryMinh.department_id = primaryMinh.department_id || 'd1111111-1111-1111-1111-111111111111';
+          primaryMinh.department_ids =
+            primaryMinh.department_ids && primaryMinh.department_ids.length > 0
+              ? primaryMinh.department_ids
+              : ['d1111111-1111-1111-1111-111111111111'];
+          primaryMinh.subject_id = primaryMinh.subject_id || 'c2222222-2222-2222-2222-222222222222';
+
+          if (duplicateMinhIds.size > 0) {
+            this.profiles = this.profiles.filter((p) => p === primaryMinh || !duplicateMinhIds.has(p.id));
+            // Re-point any local resources owned by merged duplicate IDs to the single canonical account
+            this.resources.forEach((r) => {
+              if (duplicateMinhIds.has(r.owner_id)) r.owner_id = canonicalMinhId;
+              if (r.teacher_id && duplicateMinhIds.has(r.teacher_id)) r.teacher_id = canonicalMinhId;
+            });
+            this.saveToStorage();
+          }
         }
 
         // Always ensure Thầy Nguyễn Văn Sung (nvsung_loi2.thqdien@hue.edu.vn) is active and assigned to Tổ 4-5
@@ -546,15 +518,37 @@ export class MockDatabaseStore {
           sungProf.department_ids = ['d5555555-5555-5555-5555-555555555555'];
         }
 
-        // Completely purge sunggv@gmail.com and phonglinh1978@gmail.com from mock profiles & credentials
-        this.profiles = this.profiles.filter(
-          (p) =>
-            p.email?.toLowerCase() !== 'sunggv@gmail.com' &&
-            p.email?.toLowerCase() !== 'phonglinh1978@gmail.com' &&
-            !p.email?.toLowerCase().includes('deleted.local')
-        );
-        delete this.userPasswords['sunggv@gmail.com'];
-        delete this.userPasswords['phonglinh1978@gmail.com'];
+        // Completely purge permanently deleted accounts from mock profiles & credentials
+        const purgedEmails = new Set([
+          'sunggv@gmail.com',
+          'phonglinh1978@gmail.com',
+          'topho.toan@thcs.edu.vn',
+          'giaovien.toan@thcs.edu.vn',
+          'giaovien.khoa@thcs.edu.vn',
+          'totruong.van@thcs.edu.vn',
+          'giaovien.van@thcs.edu.vn',
+        ]);
+        const purgedIds = new Set([
+          'a3333333-3333-3333-3333-333333333334',
+          'a4444444-4444-4444-4444-444444444444',
+          'a6666666-6666-6666-6666-666666666666',
+          'a7777777-7777-7777-7777-777777777777',
+          'a8888888-8888-8888-8888-888888888888',
+        ]);
+        const beforeCount = this.profiles.length;
+        this.profiles = this.profiles.filter((p) => {
+          const email = (p.email || '').toLowerCase().trim();
+          return (
+            !purgedIds.has(p.id) &&
+            !purgedEmails.has(email) &&
+            !email.includes('deleted.local')
+          );
+        });
+        purgedEmails.forEach((em) => delete this.userPasswords[em]);
+        purgedIds.forEach((id) => delete this.userPasswords[id]);
+        if (this.profiles.length !== beforeCount) {
+          this.saveToStorage();
+        }
 
         // Ensure updated Google Form URL & Sheet ID
         if (
@@ -1115,11 +1109,31 @@ export class MockDatabaseStore {
     visible = visible.filter((p) => {
       const email = (p.email || '').toLowerCase().trim();
       return (
+        p.id !== 'a3333333-3333-3333-3333-333333333334' &&
+        p.id !== 'a4444444-4444-4444-4444-444444444444' &&
+        p.id !== 'a6666666-6666-6666-6666-666666666666' &&
+        p.id !== 'a7777777-7777-7777-7777-777777777777' &&
+        p.id !== 'a8888888-8888-8888-8888-888888888888' &&
         email !== 'sunggv@gmail.com' &&
         email !== 'phonglinh1978@gmail.com' &&
+        email !== 'topho.toan@thcs.edu.vn' &&
+        email !== 'giaovien.toan@thcs.edu.vn' &&
+        email !== 'giaovien.khoa@thcs.edu.vn' &&
+        email !== 'totruong.van@thcs.edu.vn' &&
+        email !== 'giaovien.van@thcs.edu.vn' &&
         !email.includes('deleted.local') &&
         !(p.full_name || '').startsWith('[Đã xóa]')
       );
+    });
+
+    // Deduplicate by lowercase email (prefer canonical UUID account)
+    const seenEmails = new Set<string>();
+    visible = visible.filter((p) => {
+      const email = (p.email || '').toLowerCase().trim();
+      if (!email) return true;
+      if (seenEmails.has(email)) return false;
+      seenEmails.add(email);
+      return true;
     });
 
     return visible.map((p) => this.attachRelations(p));
@@ -1333,9 +1347,15 @@ export class MockDatabaseStore {
 
   public syncProfileFromLive(liveProfile: Profile, password?: string): void {
     if (!liveProfile || !liveProfile.id) return;
-    const idx = this.profiles.findIndex(
-      (p) => p.id === liveProfile.id || (liveProfile.email && p.email?.toLowerCase() === liveProfile.email.toLowerCase())
-    );
+    const liveEmail = (liveProfile.email || '').trim().toLowerCase();
+    const matchedIndices: number[] = [];
+    this.profiles.forEach((p, i) => {
+      const pEmail = (p.email || '').trim().toLowerCase();
+      if (p.id === liveProfile.id || (liveEmail && pEmail && pEmail === liveEmail)) {
+        matchedIndices.push(i);
+      }
+    });
+    const idx = matchedIndices.length > 0 ? matchedIndices[0] : -1;
     const existingDeptIds = idx >= 0 ? this.profiles[idx].department_ids : undefined;
     const resolvedDeptIds =
       (Array.isArray(liveProfile.department_ids) && liveProfile.department_ids.length > 0)
@@ -1352,6 +1372,11 @@ export class MockDatabaseStore {
     };
     if (idx >= 0) {
       this.profiles[idx] = { ...this.profiles[idx], ...normalized, department_ids: resolvedDeptIds };
+      // Remove any secondary duplicate entries with the same email
+      if (matchedIndices.length > 1) {
+        const extraSet = new Set(matchedIndices.slice(1));
+        this.profiles = this.profiles.filter((_, i) => !extraSet.has(i));
+      }
     } else {
       this.profiles.unshift(normalized);
     }
@@ -4855,7 +4880,7 @@ export class MockDatabaseStore {
     let fromDate: Date | null = null;
     let toDate: Date | null = null;
 
-    const timeRange = filters.timeRange || '30days';
+    const timeRange = filters.timeRange || 'academic_year';
     if (timeRange === 'today') {
       fromDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     } else if (timeRange === '7days') {
@@ -4875,11 +4900,20 @@ export class MockDatabaseStore {
     } else if (timeRange === 'this_year') {
       fromDate = new Date(now.getFullYear(), 0, 1);
     } else if (timeRange === 'academic_year') {
-      // Find active academic year
-      const activeYear = this.academicYears.find((ay) => ay.is_active) || this.academicYears[0];
-      if (activeYear) {
-        fromDate = new Date(activeYear.start_date);
-        toDate = new Date(activeYear.end_date);
+      if (filters.academicYear !== 'all') {
+        const matchedYear =
+          (filters.academicYear
+            ? this.academicYears.find(
+                (ay) => normalizeAcademicYear(ay.name) === normalizeAcademicYear(filters.academicYear!)
+              )
+            : null) ||
+          this.academicYears.find((ay) => ay.is_active) ||
+          this.academicYears[0];
+        if (matchedYear) {
+          fromDate = new Date(matchedYear.start_date);
+          toDate = new Date(matchedYear.end_date);
+          toDate.setHours(23, 59, 59, 999);
+        }
       }
     } else if (timeRange === 'custom') {
       if (filters.startDate) fromDate = new Date(filters.startDate);
@@ -5102,11 +5136,17 @@ export class MockDatabaseStore {
     if (role !== 'TEACHER') {
       const eligibleProfiles =
         role === 'SUBJECT_LEADER' || role === 'VICE_SUBJECT_LEADER'
-          ? this.profiles.filter(
-              (p) =>
-                p.department_id === callerProfile.department_id &&
+          ? this.profiles.filter((p) => {
+              const pDepts = getUserDepartmentIds(p);
+              const inLeaderDept =
+                userDepts.length > 0
+                  ? pDepts.some((dId) => userDepts.includes(dId))
+                  : p.department_id === callerProfile.department_id;
+              return (
+                inLeaderDept &&
                 (p.role === 'TEACHER' || p.role === 'VICE_SUBJECT_LEADER' || p.role === 'SUBJECT_LEADER')
-            )
+              );
+            })
           : this.profiles.filter(
               (p) => p.role === 'TEACHER' || p.role === 'SUBJECT_LEADER' || p.role === 'VICE_SUBJECT_LEADER'
             );
@@ -5115,19 +5155,41 @@ export class MockDatabaseStore {
         .map((p) => {
           const tResources = filtered.filter((r) => r.owner_id === p.id);
           const dept = this.departments.find((d) => d.id === p.department_id);
+          const subj = this.subjects.find((s) => s.id === p.subject_id);
+          const approved = tResources.filter((r) => r.status === 'approved').length;
+          const pendingSchool = tResources.filter(
+            (r) => r.status === 'pending_school_approval' || r.status === 'subject_leader_approved'
+          ).length;
+          const pendingSubjectLeader = tResources.filter((r) => r.status === 'submitted').length;
+          const revisionRequired = tResources.filter((r) => r.status === 'revision_required').length;
+          const rejected = tResources.filter(
+            (r) =>
+              r.status === 'rejected' ||
+              r.status === 'rejected_by_subject_leader' ||
+              r.status === 'rejected_by_school'
+          ).length;
+          const draft = tResources.filter((r) => r.status === 'draft').length;
           return {
             id: p.id,
             name: p.full_name,
             email: p.email,
             departmentName: dept ? dept.name : '—',
+            role: p.role,
+            subjectName: subj ? subj.name : '—',
             total: tResources.length,
-            approved: tResources.filter((r) => r.status === 'approved').length,
-            pending: tResources.filter((r) =>
-              ['submitted', 'pending_school_approval', 'subject_leader_approved'].includes(r.status)
-            ).length,
+            approved,
+            pending: pendingSchool + pendingSubjectLeader,
+            pendingSchool,
+            pendingSubjectLeader,
+            revisionRequired,
+            rejected,
+            draft,
           };
         })
-        .sort((a, b) => b.total - a.total);
+        .sort((a, b) => {
+          if (b.total !== a.total) return b.total - a.total;
+          return a.name.localeCompare(b.name, 'vi');
+        });
     }
 
     // 11. Approval Processing Times (Section 12)

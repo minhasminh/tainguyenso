@@ -49,7 +49,29 @@ import { MockDatabaseStore } from '../supabase/mockStore';
 import { MASTER_DEPARTMENTS, MASTER_SUBJECTS } from '../../constants/masterData';
 import { getUserDepartmentIds } from '../../utils/formatters';
 
-const EXCLUDED_LEGACY_EMAILS = new Set(['sunggv@gmail.com', 'phonglinh1978@gmail.com']);
+const EXCLUDED_LEGACY_EMAILS = new Set([
+  'sunggv@gmail.com',
+  'phonglinh1978@gmail.com',
+  'topho.toan@thcs.edu.vn',
+  'giaovien.toan@thcs.edu.vn',
+  'giaovien.khoa@thcs.edu.vn',
+  'totruong.van@thcs.edu.vn',
+  'giaovien.van@thcs.edu.vn',
+]);
+
+const EXCLUDED_LEGACY_IDS = new Set([
+  'a3333333-3333-3333-3333-333333333334',
+  'a4444444-4444-4444-4444-444444444444',
+  'a6666666-6666-6666-6666-666666666666',
+  'a7777777-7777-7777-7777-777777777777',
+  'a8888888-8888-8888-8888-888888888888',
+]);
+
+let hasPurgedRemovedAccountsFromFirestore = false;
+let hasConsolidatedDuplicateProfilesInFirestore = false;
+
+const CANONICAL_DUCMINH_ID = 'a5555555-5555-5555-5555-555555555555';
+const CANONICAL_DUCMINH_EMAIL = 'ducminh1973@gmail.com';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -62,7 +84,8 @@ function isValidEmailDocId(email?: string | null): string | null {
   return normalized;
 }
 
-function isExcludedLegacyAccount(p: { email?: string | null; status?: string | null; full_name?: string | null }): boolean {
+function isExcludedLegacyAccount(p: { id?: string | null; email?: string | null; status?: string | null; full_name?: string | null }): boolean {
+  if (p.id && EXCLUDED_LEGACY_IDS.has(p.id)) return true;
   const email = (p.email || '').trim().toLowerCase();
   if (email && (EXCLUDED_LEGACY_EMAILS.has(email) || email.includes('deleted.local'))) {
     return true;
@@ -371,14 +394,59 @@ export const firestoreService = {
         }
       }
 
-      // 2. Fetch or create profiles_public/{uid}
+      // 2. If a pre-authorized role_grant already points to an existing canonical profile doc,
+      //    reuse it directly instead of creating a duplicate profiles_public/{firebaseUid} document.
+      const canonicalProfileId =
+        roleGrant?.profile_id && roleGrant.profile_id !== uid
+          ? sanitizeFirestoreId(roleGrant.profile_id)
+          : null;
+
+      let canonicalPubData: any = null;
+      if (canonicalProfileId) {
+        try {
+          const canonicalSnap = await getDoc(doc(db, 'profiles_public', canonicalProfileId));
+          if (canonicalSnap.exists()) {
+            canonicalPubData = canonicalSnap.data();
+          }
+        } catch {
+          // Fallback to uid doc below
+        }
+      }
+
       const pubRef = doc(db, 'profiles_public', uid);
       const privRef = doc(db, 'profiles_private', uid);
       const [pubSnap, privSnap] = await Promise.all([getDoc(pubRef), getDoc(privRef)]);
 
-      let pubData: any = pubSnap.exists() ? pubSnap.data() : null;
+      let pubData: any = canonicalPubData || (pubSnap.exists() ? pubSnap.data() : null);
 
-      if (!pubData) {
+      // If both a canonical UUID profile and a redundant Firebase Auth UID profile exist for the same email,
+      // clean up stale admin doc for ducminh1973@gmail.com and avoid creating a duplicate doc.
+      if (canonicalPubData) {
+        if (email === CANONICAL_DUCMINH_EMAIL) {
+          await deleteDoc(doc(db, 'admins', uid)).catch(() => {});
+          if (canonicalPubData.role !== 'TEACHER') {
+            await updateDoc(doc(db, 'profiles_public', canonicalProfileId!), {
+              role: 'TEACHER',
+              updated_at: nowIso,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+            canonicalPubData = { ...canonicalPubData, role: 'TEACHER' };
+            pubData = canonicalPubData;
+          }
+          if (emailKey && roleGrant && roleGrant.role !== 'TEACHER') {
+            await updateDoc(doc(db, 'role_grants', emailKey), {
+              role: 'TEACHER',
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+            roleGrant = { ...roleGrant, role: 'TEACHER' };
+          }
+        }
+        // If current user is admin and a duplicate uid mirror doc exists, remove the redundant mirror doc
+        if (isBootstrappedAdmin && pubSnap.exists()) {
+          await deleteDoc(pubRef).catch(() => {});
+          await deleteDoc(privRef).catch(() => {});
+        }
+      } else if (!pubData) {
         const displayName = truncateRequiredStr(
           roleGrant?.full_name || fallbackProfile?.full_name || currentUser.displayName || email.split('@')[0],
           150,
@@ -424,7 +492,7 @@ export const firestoreService = {
       } else if (
         !isBootstrappedAdmin &&
         (
-          email === 'ducminh1973@gmail.com' ||
+          email === CANONICAL_DUCMINH_EMAIL ||
           (pubData.role === 'ADMIN' && roleGrant?.role !== 'ADMIN' && fallbackProfile?.role === 'TEACHER')
         )
       ) {
@@ -458,8 +526,8 @@ export const firestoreService = {
         }
       }
 
-      // 3. Ensure profiles_private/{uid}
-      if (!privSnap.exists() && email) {
+      // 3. Ensure profiles_private/{uid} only if no canonical UUID profile is already serving this account
+      if (!canonicalPubData && !privSnap.exists() && email) {
         await setDoc(privRef, {
           id: uid,
           uid,
@@ -471,7 +539,7 @@ export const firestoreService = {
 
       const effectiveRole: UserRole = isBootstrappedAdmin
         ? 'ADMIN'
-        : email === 'ducminh1973@gmail.com'
+        : email === CANONICAL_DUCMINH_EMAIL
         ? 'TEACHER'
         : (roleGrant?.role as UserRole) || (pubData.role as UserRole) || 'TEACHER';
       const effectiveStatus: UserStatus = isBootstrappedAdmin
@@ -485,8 +553,11 @@ export const firestoreService = {
           : fallbackProfile?.department_ids || [];
 
       const hydrated: Profile = enrichProfileMeta({
-        id: roleGrant?.profile_id || pubData.id || uid,
-        full_name: roleGrant?.full_name || pubData.full_name || currentUser.displayName || email,
+        id: canonicalProfileId || roleGrant?.profile_id || pubData.id || uid,
+        full_name:
+          email === CANONICAL_DUCMINH_EMAIL
+            ? 'Lê Đức Minh'
+            : roleGrant?.full_name || pubData.full_name || currentUser.displayName || email,
         email,
         avatar_url: pubData.avatar_url || currentUser.photoURL || null,
         department_id: roleGrant?.department_id || pubData.department_id || effectiveDeptIds[0] || null,
@@ -532,31 +603,50 @@ export const firestoreService = {
         }
       }
 
-      const rawProfiles: Profile[] = pubSnap.docs
-        .map((d) => {
-          const data = d.data();
-          const email =
-            emailMap.get(d.id) ||
-            (d.id === auth.currentUser?.uid ? getFirebaseUserEmail() || null : null);
-          return enrichProfileMeta({
-            id: data.id || d.id,
-            full_name: data.full_name || 'Giáo viên',
-            email,
-            avatar_url: data.avatar_url || null,
-            department_id: data.department_id || null,
-            department_ids: Array.isArray(data.department_ids) ? data.department_ids : [],
-            subject_id: data.subject_id || null,
-            role: (data.role as UserRole) || 'TEACHER',
-            status: (data.status as UserStatus) || 'active',
-            created_at: toIsoString(data.created_at || data.createdAt),
-            updated_at: toIsoString(data.updated_at || data.updatedAt),
-          });
-        })
-        .filter((p) => !isExcludedLegacyAccount(p));
+      const allMappedProfiles: Profile[] = pubSnap.docs.map((d) => {
+        const data = d.data();
+        const email =
+          emailMap.get(d.id) ||
+          (d.id === auth.currentUser?.uid ? getFirebaseUserEmail() || null : null);
+        return enrichProfileMeta({
+          id: data.id || d.id,
+          full_name: data.full_name || 'Giáo viên',
+          email,
+          avatar_url: data.avatar_url || null,
+          department_id: data.department_id || null,
+          department_ids: Array.isArray(data.department_ids) ? data.department_ids : [],
+          subject_id: data.subject_id || null,
+          role: (data.role as UserRole) || 'TEACHER',
+          status: (data.status as UserStatus) || 'active',
+          created_at: toIsoString(data.created_at || data.createdAt),
+          updated_at: toIsoString(data.updated_at || data.updatedAt),
+        });
+      });
+
+      // Permanently delete any excluded accounts still lingering in Firestore (runs once per admin session)
+      if (isAdmin && !hasPurgedRemovedAccountsFromFirestore) {
+        hasPurgedRemovedAccountsFromFirestore = true;
+        const toDeleteIds = new Set<string>(EXCLUDED_LEGACY_IDS);
+        allMappedProfiles.forEach((p) => {
+          if (isExcludedLegacyAccount(p)) toDeleteIds.add(p.id);
+        });
+        const deleteOps: Promise<any>[] = [];
+        toDeleteIds.forEach((docId) => {
+          deleteOps.push(deleteDoc(doc(db, 'profiles_public', docId)).catch(() => {}));
+          deleteOps.push(deleteDoc(doc(db, 'profiles_private', docId)).catch(() => {}));
+        });
+        EXCLUDED_LEGACY_EMAILS.forEach((em) => {
+          deleteOps.push(deleteDoc(doc(db, 'role_grants', em)).catch(() => {}));
+        });
+        void Promise.allSettled(deleteOps);
+      }
+
+      const rawProfiles: Profile[] = allMappedProfiles.filter((p) => !isExcludedLegacyAccount(p));
 
       // Deduplicate by email when both a Firebase Auth UID bootstrap doc and a canonical legacy UUID doc exist
       const byEmail = new Map<string, Profile>();
       const noEmailList: Profile[] = [];
+      const duplicateDocsToClean: Array<{ dupId: string; canonicalId: string; canonicalName: string; emailKey: string }> = [];
 
       for (const p of rawProfiles) {
         const emailKey = (p.email || '').trim().toLowerCase();
@@ -568,17 +658,43 @@ export const firestoreService = {
         if (!existing) {
           byEmail.set(emailKey, p);
         } else {
-          // Prefer canonical UUID profile record; force ADMIN only for default bootstrapped admin email
+          // Prefer canonical UUID profile record (especially a5555555-... for ducminh1973@gmail.com)
+          const pIsCanonicalDucMinh = emailKey === CANONICAL_DUCMINH_EMAIL && p.id === CANONICAL_DUCMINH_ID;
+          const existingIsCanonicalDucMinh = emailKey === CANONICAL_DUCMINH_EMAIL && existing.id === CANONICAL_DUCMINH_ID;
           const pIsUuid = UUID_REGEX.test(p.id);
           const existingIsUuid = UUID_REGEX.test(existing.id);
-          const primary = pIsUuid && !existingIsUuid ? p : existing;
-          const secondary = primary === p ? existing : p;
+
+          let primary = existing;
+          let secondary = p;
+          if (pIsCanonicalDucMinh && !existingIsCanonicalDucMinh) {
+            primary = p;
+            secondary = existing;
+          } else if (!existingIsCanonicalDucMinh && pIsUuid && !existingIsUuid) {
+            primary = p;
+            secondary = existing;
+          }
+
+          if (secondary.id !== primary.id) {
+            duplicateDocsToClean.push({
+              dupId: secondary.id,
+              canonicalId: primary.id,
+              canonicalName: emailKey === CANONICAL_DUCMINH_EMAIL ? 'Lê Đức Minh' : primary.full_name,
+              emailKey,
+            });
+          }
+
           const mergedRole: UserRole =
-            emailKey === BOOTSTRAPPED_ADMIN_EMAIL ? 'ADMIN' : primary.role;
+            emailKey === BOOTSTRAPPED_ADMIN_EMAIL
+              ? 'ADMIN'
+              : emailKey === CANONICAL_DUCMINH_EMAIL
+              ? 'TEACHER'
+              : primary.role;
+          const mergedName = emailKey === CANONICAL_DUCMINH_EMAIL ? 'Lê Đức Minh' : primary.full_name;
           byEmail.set(
             emailKey,
             enrichProfileMeta({
               ...primary,
+              full_name: mergedName,
               role: mergedRole,
               avatar_url: primary.avatar_url || secondary.avatar_url,
               department_id: primary.department_id || secondary.department_id,
@@ -592,7 +708,103 @@ export const firestoreService = {
         }
       }
 
-      const result = [...byEmail.values(), ...noEmailList].sort((a, b) =>
+      // Also deduplicate non-UUID docs in noEmailList (important when non-admin users read profiles_public without emailMap)
+      const dedupedNoEmail: Profile[] = [];
+      const canonicalByNameAndRole = new Map<string, Profile>();
+      [...byEmail.values(), ...noEmailList].forEach((p) => {
+        if (UUID_REGEX.test(p.id)) {
+          const normKey = `${(p.full_name || '').trim().toLowerCase()}|${p.role}|${p.department_id || ''}`;
+          canonicalByNameAndRole.set(normKey, p);
+          if (p.id === CANONICAL_DUCMINH_ID) {
+            canonicalByNameAndRole.set('lê đức minh|TEACHER', p);
+            canonicalByNameAndRole.set('vũ đức minh (giáo viên tin học)|TEACHER', p);
+          }
+        }
+      });
+
+      for (const p of noEmailList) {
+        if (!UUID_REGEX.test(p.id)) {
+          const normName = (p.full_name || '').trim().toLowerCase();
+          const normKey = `${normName}|${p.role}|${p.department_id || ''}`;
+          const ducMinhMatch =
+            (normName === 'lê đức minh' || normName.includes('đức minh')) &&
+            p.role === 'TEACHER' &&
+            canonicalByNameAndRole.get('lê đức minh|TEACHER');
+          const matchedCanonical = ducMinhMatch || canonicalByNameAndRole.get(normKey);
+          if (matchedCanonical && matchedCanonical.id !== p.id) {
+            duplicateDocsToClean.push({
+              dupId: p.id,
+              canonicalId: matchedCanonical.id,
+              canonicalName: matchedCanonical.id === CANONICAL_DUCMINH_ID ? 'Lê Đức Minh' : matchedCanonical.full_name,
+              emailKey: (matchedCanonical.email || '').trim().toLowerCase(),
+            });
+            continue;
+          }
+        }
+        dedupedNoEmail.push(p);
+      }
+
+      // Physically consolidate & remove duplicate Firestore docs once per admin session
+      if (isAdmin && !hasConsolidatedDuplicateProfilesInFirestore && duplicateDocsToClean.length > 0) {
+        hasConsolidatedDuplicateProfilesInFirestore = true;
+        const nowIso = new Date().toISOString();
+        void (async () => {
+          for (const dup of duplicateDocsToClean) {
+            try {
+              // Repoint any resources referencing the duplicate owner_id / teacher_id to the canonical profile ID
+              const dupResSnap = await getDocs(
+                query(collection(db, 'resources'), where('owner_id', '==', dup.dupId), limit(500))
+              );
+              for (const rDoc of dupResSnap.docs) {
+                await updateDoc(rDoc.ref, {
+                  owner_id: dup.canonicalId,
+                  teacher_id: dup.canonicalId,
+                  owner_name: truncateStr(dup.canonicalName, 150),
+                  updated_at: nowIso,
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+
+              // Ensure canonical Lê Đức Minh (ducminh1973@gmail.com) profile metadata is unified
+              if (dup.canonicalId === CANONICAL_DUCMINH_ID) {
+                await updateDoc(doc(db, 'profiles_public', CANONICAL_DUCMINH_ID), {
+                  full_name: 'Lê Đức Minh',
+                  role: 'TEACHER',
+                  status: 'active',
+                  department_id: 'd1111111-1111-1111-1111-111111111111',
+                  department_ids: ['d1111111-1111-1111-1111-111111111111'],
+                  subject_id: 'c2222222-2222-2222-2222-222222222222',
+                  updated_at: nowIso,
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+                await updateDoc(doc(db, 'role_grants', CANONICAL_DUCMINH_EMAIL), {
+                  profile_id: CANONICAL_DUCMINH_ID,
+                  full_name: 'Lê Đức Minh',
+                  role: 'TEACHER',
+                  status: 'active',
+                  department_id: 'd1111111-1111-1111-1111-111111111111',
+                  department_ids: ['d1111111-1111-1111-1111-111111111111'],
+                  subject_id: 'c2222222-2222-2222-2222-222222222222',
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+
+              // Delete the redundant duplicate profile docs
+              await Promise.allSettled([
+                deleteDoc(doc(db, 'profiles_public', dup.dupId)),
+                deleteDoc(doc(db, 'profiles_private', dup.dupId)),
+                dup.emailKey === CANONICAL_DUCMINH_EMAIL
+                  ? deleteDoc(doc(db, 'admins', dup.dupId))
+                  : Promise.resolve(),
+              ]);
+            } catch (err) {
+              console.warn('[Firebase] Duplicate profile consolidation warning:', err);
+            }
+          }
+        })();
+      }
+
+      const result = [...byEmail.values(), ...dedupedNoEmail].sort((a, b) =>
         (b.created_at || '').localeCompare(a.created_at || '')
       );
       return result;
@@ -804,12 +1016,22 @@ export const firestoreService = {
       const existingPrivIds = new Set(privSnap.docs.map((d) => d.id));
       const existingGrantIds = new Set(grantSnap ? grantSnap.docs.map((d) => d.id) : []);
 
-      // Find any non-UUID Firebase Auth UID mirror docs for ducminh1973@gmail.com to ensure they are TEACHER
-      const staleDucMinhUids: string[] = [];
+      // Find any non-UUID Firebase Auth UID mirror docs for ducminh1973@gmail.com and merge them into canonical UUID
+      const staleDucMinhUids = new Set<string>();
       privSnap.forEach((d) => {
         const em = String(d.data()?.email || '').trim().toLowerCase();
-        if (em === 'ducminh1973@gmail.com' && !UUID_REGEX.test(d.id)) {
-          staleDucMinhUids.push(d.id);
+        if (em === CANONICAL_DUCMINH_EMAIL && d.id !== CANONICAL_DUCMINH_ID) {
+          staleDucMinhUids.add(d.id);
+        }
+      });
+      pubSnap.forEach((d) => {
+        if (d.id === CANONICAL_DUCMINH_ID || UUID_REGEX.test(d.id)) return;
+        const nameLower = String(d.data()?.full_name || '').trim().toLowerCase();
+        if (
+          (nameLower === 'lê đức minh' || nameLower.includes('đức minh')) &&
+          d.data()?.role === 'TEACHER'
+        ) {
+          staleDucMinhUids.add(d.id);
         }
       });
 
@@ -824,18 +1046,27 @@ export const firestoreService = {
       let updated = 0;
 
       for (const staleUid of staleDucMinhUids) {
-        if (existingPubIds.has(staleUid)) {
-          ops.push({
-            isUpdate: true,
-            ref: doc(db, 'profiles_public', staleUid),
-            data: {
-              role: 'TEACHER',
+        try {
+          const dupResSnap = await getDocs(
+            query(collection(db, 'resources'), where('owner_id', '==', staleUid), limit(500))
+          );
+          for (const rDoc of dupResSnap.docs) {
+            await updateDoc(rDoc.ref, {
+              owner_id: CANONICAL_DUCMINH_ID,
+              teacher_id: CANONICAL_DUCMINH_ID,
+              owner_name: 'Lê Đức Minh',
               updated_at: nowIso,
               updatedAt: serverTimestamp(),
-            },
-          });
+            }).catch(() => {});
+          }
+        } catch {
+          // Non-fatal
         }
-        await deleteDoc(doc(db, 'admins', staleUid)).catch(() => {});
+        await Promise.allSettled([
+          deleteDoc(doc(db, 'profiles_public', staleUid)),
+          deleteDoc(doc(db, 'profiles_private', staleUid)),
+          deleteDoc(doc(db, 'admins', staleUid)),
+        ]);
       }
 
       for (const p of legacyProfiles) {
@@ -1373,7 +1604,11 @@ export const firestoreService = {
         if (params.grade_id && params.grade_id !== 'all' && r.grade_id !== params.grade_id) return false;
         if (params.grades && params.grades.length > 0 && (!r.grade_id || !params.grades.includes(r.grade_id))) return false;
         if (params.class_name && params.class_name !== 'all' && r.class_name !== params.class_name) return false;
-        if (params.school_year && params.school_year !== 'all' && r.school_year !== params.school_year) return false;
+        if (params.school_year && params.school_year !== 'all') {
+          const normParam = params.school_year.trim().replace(/[–—−]/g, '-').replace(/\s*-\s*/g, '-');
+          const normRes = (r.school_year || '').trim().replace(/[–—−]/g, '-').replace(/\s*-\s*/g, '-');
+          if (normRes !== normParam && r.academic_year_id !== params.school_year) return false;
+        }
         if (params.resource_type && params.resource_type !== 'all' && r.resource_type !== params.resource_type) return false;
         if (params.resource_types && params.resource_types.length > 0 && !params.resource_types.includes(r.resource_type)) return false;
 

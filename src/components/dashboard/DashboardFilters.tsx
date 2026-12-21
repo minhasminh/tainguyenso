@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Filter,
   RotateCcw,
@@ -47,6 +47,10 @@ export function DashboardFilters({
   const [localFilters, setLocalFilters] = useState<DashboardFilterParams>({ ...filters });
   const [isExpanded, setIsExpanded] = useState(false);
 
+  useEffect(() => {
+    setLocalFilters({ ...filters });
+  }, [filters]);
+
   const userRole = profile?.role;
   const isTeacher = userRole === 'TEACHER';
   const isSubjectLeader = userRole === 'SUBJECT_LEADER' || userRole === 'VICE_SUBJECT_LEADER';
@@ -86,9 +90,10 @@ export function DashboardFilters({
   };
 
   const handleReset = () => {
+    const activeYear = academicYears.find((ay) => ay.is_active);
     const defaultFilters: DashboardFilterParams = {
-      timeRange: '30days',
-      academicYear: '2026–2027',
+      timeRange: 'academic_year',
+      academicYear: activeYear?.name || '2026–2027',
       departmentId: isSubjectLeader ? profile?.department_id || 'all' : 'all',
       teacherId: 'all',
       subjectId: 'all',
@@ -100,6 +105,33 @@ export function DashboardFilters({
     onReset();
   };
 
+  const timeRangeBadgeLabel = (() => {
+    switch (localFilters.timeRange) {
+      case 'today':
+        return 'Hôm nay';
+      case '7days':
+        return '7 ngày qua';
+      case '30days':
+        return '30 ngày qua';
+      case 'this_month':
+        return 'Tháng này';
+      case 'last_month':
+        return 'Tháng trước';
+      case 'this_quarter':
+        return 'Quý này';
+      case '6months':
+        return '6 tháng qua';
+      case 'this_year':
+        return `Năm ${new Date().getFullYear()}`;
+      case 'academic_year':
+        return localFilters.academicYear && localFilters.academicYear !== 'all'
+          ? `Cả năm học ${localFilters.academicYear}`
+          : 'Tất cả thời gian';
+      default:
+        return 'Tùy chọn ngày';
+    }
+  })();
+
   return (
     <div className="bg-white rounded-xl border border-slate-200 shadow-xs mb-6 overflow-hidden">
       <div className="p-4 bg-slate-50/70 border-b border-slate-200/80 flex items-center justify-between">
@@ -107,13 +139,7 @@ export function DashboardFilters({
           <Filter className="w-4 h-4 text-indigo-600" />
           <h2 className="text-sm font-semibold text-slate-800">Bộ lọc thống kê dữ liệu</h2>
           <span className="text-xs text-slate-500 bg-white px-2 py-0.5 rounded-full border border-slate-200">
-            {localFilters.timeRange === '30days'
-              ? '30 ngày qua'
-              : localFilters.timeRange === '7days'
-                ? '7 ngày qua'
-                : localFilters.timeRange === 'this_month'
-                  ? 'Tháng này'
-                  : 'Đã tùy biến'}
+            {timeRangeBadgeLabel}
           </span>
         </div>
 
@@ -143,15 +169,15 @@ export function DashboardFilters({
               aria-label="Khoảng thời gian"
               className="w-full text-xs rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
             >
+              <option value="academic_year">Cả năm học (Mặc định)</option>
               <option value="today">Hôm nay</option>
               <option value="7days">7 ngày qua</option>
-              <option value="30days">30 ngày qua (Mặc định)</option>
+              <option value="30days">30 ngày qua</option>
               <option value="this_month">Tháng này</option>
               <option value="last_month">Tháng trước</option>
               <option value="this_quarter">Quý này</option>
               <option value="6months">6 tháng qua</option>
-              <option value="this_year">Năm 2026</option>
-              <option value="academic_year">Cả năm học (2026–2027)</option>
+              <option value="this_year">Năm {new Date().getFullYear()}</option>
               <option value="custom">Tùy chọn ngày...</option>
             </select>
           </div>

@@ -6,6 +6,7 @@ import {
   Sparkles,
   UploadCloud,
   FolderArchive,
+  Users,
 } from 'lucide-react';
 import { Profile } from '../../types';
 import { getRoleInfo } from '../../utils/formatters';
@@ -14,22 +15,30 @@ interface DashboardHeaderProps {
   profile: Profile | null;
   lastUpdated: Date;
   isLoading: boolean;
+  isExporting?: boolean;
   onRefresh: () => void;
   onExport: () => void;
+  onExportSchoolWideTeachers?: () => void;
 }
 
 export function DashboardHeader({
   profile,
   lastUpdated,
   isLoading,
+  isExporting = false,
   onRefresh,
   onExport,
+  onExportSchoolWideTeachers,
 }: DashboardHeaderProps) {
   const roleInfo = getRoleInfo(profile?.role);
+  const isSubjectLeader =
+    profile?.role === 'SUBJECT_LEADER' || profile?.role === 'VICE_SUBJECT_LEADER';
+  const isPrincipalOrAdmin =
+    profile?.role === 'ADMIN' || profile?.role === 'SCHOOL_ADMIN';
   const canExport =
-    profile?.role === 'ADMIN' ||
-    profile?.role === 'SCHOOL_ADMIN' ||
-    profile?.role === 'VICE_PRINCIPAL';
+    isPrincipalOrAdmin ||
+    profile?.role === 'VICE_PRINCIPAL' ||
+    isSubjectLeader;
 
   return (
     <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-800 text-white p-6 sm:p-8 shadow-sm mb-6">
@@ -83,14 +92,33 @@ export function DashboardHeader({
             <span>Kho tài nguyên</span>
           </a>
 
+          {isPrincipalOrAdmin && onExportSchoolWideTeachers && (
+            <button
+              onClick={onExportSchoolWideTeachers}
+              disabled={isExporting}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 text-white border border-emerald-300/40 text-xs font-semibold transition-smooth cursor-pointer disabled:opacity-60"
+              title="Xuất CSV thống kê tài nguyên số của giáo viên toàn trường"
+            >
+              <Users className={`w-4 h-4 ${isExporting ? 'animate-pulse' : ''}`} />
+              <span>{isExporting ? 'Đang xuất...' : 'Xuất CSV GV toàn trường'}</span>
+            </button>
+          )}
+
           {canExport && (
             <button
               onClick={onExport}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-semibold transition-smooth cursor-pointer"
-              title="Xuất bảng số liệu CSV toàn trường"
+              disabled={isExporting}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-semibold transition-smooth cursor-pointer disabled:opacity-60"
+              title={
+                isSubjectLeader
+                  ? 'Xuất CSV thống kê tài nguyên số các thành viên trong tổ'
+                  : 'Xuất bảng số liệu CSV tổng hợp toàn trường'
+              }
             >
-              <Download className="w-4 h-4" />
-              <span className="hidden sm:inline">Xuất CSV</span>
+              <Download className={`w-4 h-4 ${isExporting ? 'animate-bounce' : ''}`} />
+              <span className="hidden sm:inline">
+                {isExporting ? 'Đang xuất...' : isSubjectLeader ? 'Xuất CSV tổ' : 'Xuất CSV'}
+              </span>
             </button>
           )}
 

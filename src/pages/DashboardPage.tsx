@@ -38,6 +38,7 @@ export function DashboardPage() {
   const toast = useToast();
 
   const [loading, setLoading] = useState<boolean>(true);
+  const [exporting, setExporting] = useState<boolean>(false);
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date());
   const [data, setData] = useState<DashboardData | null>(null);
 
@@ -50,7 +51,7 @@ export function DashboardPage() {
 
   // Filter state
   const [filters, setFilters] = useState<DashboardFilterParams>(() => ({
-    timeRange: '30days',
+    timeRange: 'academic_year',
     academicYear: '2026–2027',
     departmentId: (profile?.role === 'SUBJECT_LEADER' || profile?.role === 'VICE_SUBJECT_LEADER') ? profile.department_id || 'all' : 'all',
     teacherId: 'all',
@@ -134,9 +135,10 @@ export function DashboardPage() {
   };
 
   const handleResetFilters = () => {
+    const activeYear = academicYears.find((y) => y.is_active);
     const defaultFilters: DashboardFilterParams = {
-      timeRange: '30days',
-      academicYear: '2026–2027',
+      timeRange: 'academic_year',
+      academicYear: activeYear?.name || '2026–2027',
       departmentId: (profile?.role === 'SUBJECT_LEADER' || profile?.role === 'VICE_SUBJECT_LEADER') ? profile.department_id || 'all' : 'all',
       teacherId: 'all',
       subjectId: 'all',
@@ -147,13 +149,50 @@ export function DashboardPage() {
     setFilters(defaultFilters);
   };
 
-  const handleExportReport = () => {
-    if (!data) return;
+  const handleExportMembersCSV = async () => {
+    if (!profile || exporting) return;
     try {
+      setExporting(true);
+      const result = await dashboardService.exportDepartmentMembersToCSV(profile, filters, data);
+      toast.success(
+        `Đã xuất file CSV thống kê tài nguyên số của ${result.memberCount} thành viên (${result.departmentName})`
+      );
+    } catch (err: any) {
+      toast.error(err.message || 'Không thể xuất báo cáo thống kê thành viên');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleExportSchoolWideTeachers = async () => {
+    if (!profile || exporting) return;
+    try {
+      setExporting(true);
+      const result = await dashboardService.exportSchoolWideTeachersToCSV(profile, filters, data);
+      toast.success(
+        `Đã xuất file CSV thống kê tài nguyên số của ${result.teacherCount} giáo viên toàn trường (${result.departmentCount} tổ chuyên môn)`
+      );
+    } catch (err: any) {
+      toast.error(err.message || 'Không thể xuất báo cáo thống kê giáo viên toàn trường');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleExportReport = async () => {
+    if (!data || !profile || exporting) return;
+    if (profile.role === 'SUBJECT_LEADER' || profile.role === 'VICE_SUBJECT_LEADER') {
+      await handleExportMembersCSV();
+      return;
+    }
+    try {
+      setExporting(true);
       dashboardService.exportReportToCSV(data, profile);
       toast.success('Đã xuất báo cáo thống kê CSV (tương thích Microsoft Excel)');
     } catch (err: any) {
       toast.error(err.message || 'Không thể xuất báo cáo');
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -231,7 +270,7 @@ export function DashboardPage() {
   };
 
   const isTeacher = profile?.role === 'TEACHER';
-  const isSubjectLeader = profile?.role === 'SUBJECT_LEADER' || profile?.role === 'VICE_SUBJECT_LEADER';
+  const isPrincipalOrAdmin = profile?.role === 'ADMIN' || profile?.role === 'SCHOOL_ADMIN';
   const isLeaderOrAdmin =
     profile?.role === 'ADMIN' ||
     profile?.role === 'SCHOOL_ADMIN' ||
@@ -246,8 +285,10 @@ export function DashboardPage() {
         profile={profile}
         lastUpdated={lastUpdated}
         isLoading={loading}
+        isExporting={exporting}
         onRefresh={handleRefresh}
         onExport={handleExportReport}
+        onExportSchoolWideTeachers={isPrincipalOrAdmin ? handleExportSchoolWideTeachers : undefined}
       />
 
       {/* 2. Filter Bar */}
@@ -332,6 +373,9 @@ export function DashboardPage() {
               data={data.teacherStats}
               profile={profile}
               onSelectTeacher={handleSelectTeacher}
+              onExport={handleExportMembersCSV}
+              onExportSchoolWide={isPrincipalOrAdmin ? handleExportSchoolWideTeachers : undefined}
+              isExporting={exporting}
             />
           )}
 

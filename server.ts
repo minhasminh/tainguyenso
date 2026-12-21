@@ -524,8 +524,18 @@ app.get('/api/users', async (_req: Request, res: Response) => {
         const filtered = data.filter((u: any) => {
           const email = (u.email || '').toLowerCase().trim();
           if (
+            u.id === 'a3333333-3333-3333-3333-333333333334' ||
+            u.id === 'a4444444-4444-4444-4444-444444444444' ||
+            u.id === 'a6666666-6666-6666-6666-666666666666' ||
+            u.id === 'a7777777-7777-7777-7777-777777777777' ||
+            u.id === 'a8888888-8888-8888-8888-888888888888' ||
             email === 'sunggv@gmail.com' ||
             email === 'phonglinh1978@gmail.com' ||
+            email === 'topho.toan@thcs.edu.vn' ||
+            email === 'giaovien.toan@thcs.edu.vn' ||
+            email === 'giaovien.khoa@thcs.edu.vn' ||
+            email === 'totruong.van@thcs.edu.vn' ||
+            email === 'giaovien.van@thcs.edu.vn' ||
             email.includes('deleted.local') ||
             u.status === 'deleted' ||
             (u.full_name || '').startsWith('[Đã xóa]')

@@ -451,9 +451,16 @@ export interface DashboardTeacherStat {
   name: string;
   email: string | null;
   departmentName: string;
+  role?: UserRole;
+  subjectName?: string;
   total: number;
   approved: number;
   pending: number;
+  pendingSchool?: number;
+  pendingSubjectLeader?: number;
+  revisionRequired?: number;
+  rejected?: number;
+  draft?: number;
 }
 
 export interface ApprovalProcessingTimes {
