@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && node scripts/verify-build.mjs",
+    "build": "node --v8-pool-size=1 scripts/build-safe.mjs",
     "verify:build": "node scripts/verify-build.mjs",
     "start": "node server.ts",
     "preview": "vite preview",
