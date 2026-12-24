@@ -361,26 +361,23 @@ export const firestoreService = {
     if (!currentUser || !isFirebaseAuthenticated()) return null;
 
     const uid = sanitizeFirestoreId(currentUser.uid);
-    const email = getFirebaseUserEmail(currentUser) || (fallbackProfile?.email || '').trim().toLowerCase();
+    const email = getFirebaseUserEmail(currentUser);
+    if (!email || isExcludedLegacyAccount({ email })) {
+      return null;
+    }
+
+    const validFallback =
+      fallbackProfile &&
+      !isExcludedLegacyAccount(fallbackProfile) &&
+      (!fallbackProfile.email || fallbackProfile.email.trim().toLowerCase() === email)
+        ? fallbackProfile
+        : null;
+
     const isBootstrappedAdmin = email === BOOTSTRAPPED_ADMIN_EMAIL;
     const nowIso = new Date().toISOString();
 
     try {
-      // 1. Ensure /admins/{uid} for bootstrapped admin
-      if (isBootstrappedAdmin) {
-        const adminRef = doc(db, 'admins', uid);
-        const adminSnap = await getDoc(adminRef);
-        if (!adminSnap.exists()) {
-          await setDoc(adminRef, {
-            uid,
-            email,
-            role: 'ADMIN',
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
-
-      // 1b. Check admin-issued role_grants/{email} to preserve previously assigned role & departments
+      // 1. Check admin-issued role_grants/{email} FIRST to enforce strict allowlist
       const emailKey = isValidEmailDocId(email);
       let roleGrant: any = null;
       if (emailKey) {
@@ -394,7 +391,62 @@ export const firestoreService = {
         }
       }
 
-      // 2. If a pre-authorized role_grant already points to an existing canonical profile doc,
+      // Strictly reject Google accounts that were NOT pre-created by an Admin
+      const isAdminAuthorized = isBootstrappedAdmin || Boolean(roleGrant) || Boolean(validFallback);
+      if (!isAdminAuthorized) {
+        return null;
+      }
+
+      // Immediately reflect locked/inactive status without creating or mutating Firestore documents
+      const preResolvedStatus: UserStatus = isBootstrappedAdmin
+        ? 'active'
+        : (roleGrant?.status as UserStatus) || (validFallback?.status as UserStatus) || 'active';
+
+      if (preResolvedStatus === 'locked' || preResolvedStatus === 'inactive') {
+        return enrichProfileMeta({
+          id: roleGrant?.profile_id || validFallback?.id || uid,
+          full_name:
+            roleGrant?.full_name || validFallback?.full_name || currentUser.displayName || email,
+          email,
+          avatar_url: validFallback?.avatar_url || currentUser.photoURL || null,
+          department_id: roleGrant?.department_id || validFallback?.department_id || null,
+          department_ids:
+            Array.isArray(roleGrant?.department_ids) && roleGrant.department_ids.length > 0
+              ? roleGrant.department_ids
+              : validFallback?.department_ids || [],
+          subject_id: roleGrant?.subject_id || validFallback?.subject_id || null,
+          role: (roleGrant?.role as UserRole) || validFallback?.role || 'TEACHER',
+          status: preResolvedStatus,
+          created_at: validFallback?.created_at || nowIso,
+          updated_at: validFallback?.updated_at || nowIso,
+        });
+      }
+
+      // If account was created by Admin in school DB (Supabase) but hasn't been synced to Firestore role_grants yet,
+      // allow sign-in using the verified school profile without failing on Firestore rules.
+      if (!isBootstrappedAdmin && !roleGrant && validFallback) {
+        return enrichProfileMeta({
+          ...validFallback,
+          email,
+          avatar_url: validFallback.avatar_url || currentUser.photoURL || null,
+        });
+      }
+
+      // 2. Ensure /admins/{uid} for bootstrapped admin
+      if (isBootstrappedAdmin) {
+        const adminRef = doc(db, 'admins', uid);
+        const adminSnap = await getDoc(adminRef);
+        if (!adminSnap.exists()) {
+          await setDoc(adminRef, {
+            uid,
+            email,
+            role: 'ADMIN',
+            createdAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // 3. If a pre-authorized role_grant already points to an existing canonical profile doc,
       //    reuse it directly instead of creating a duplicate profiles_public/{firebaseUid} document.
       const canonicalProfileId =
         roleGrant?.profile_id && roleGrant.profile_id !== uid
@@ -448,7 +500,7 @@ export const firestoreService = {
         }
       } else if (!pubData) {
         const displayName = truncateRequiredStr(
-          roleGrant?.full_name || fallbackProfile?.full_name || currentUser.displayName || email.split('@')[0],
+          roleGrant?.full_name || validFallback?.full_name || currentUser.displayName || email.split('@')[0],
           150,
           'Cán bộ Giáo viên'
         );
@@ -460,15 +512,15 @@ export const firestoreService = {
           : (roleGrant?.status as UserStatus) || 'active';
         const deptIds: string[] = Array.isArray(roleGrant?.department_ids) && roleGrant.department_ids.length > 0
           ? roleGrant.department_ids.slice(0, 10)
-          : (fallbackProfile?.department_ids || []).slice(0, 10);
-        const deptId = truncateStr(roleGrant?.department_id || fallbackProfile?.department_id || deptIds[0] || null, 128);
-        const subjectId = truncateStr(roleGrant?.subject_id || fallbackProfile?.subject_id || null, 128);
+          : (validFallback?.department_ids || []).slice(0, 10);
+        const deptId = truncateStr(roleGrant?.department_id || validFallback?.department_id || deptIds[0] || null, 128);
+        const subjectId = truncateStr(roleGrant?.subject_id || validFallback?.subject_id || null, 128);
 
         const newPub = {
           id: uid,
           uid,
           full_name: displayName,
-          avatar_url: truncateStr(currentUser.photoURL || fallbackProfile?.avatar_url, 1000),
+          avatar_url: truncateStr(currentUser.photoURL || validFallback?.avatar_url, 1000),
           department_id: deptId,
           department_ids: deptIds,
           subject_id: subjectId,
@@ -493,7 +545,7 @@ export const firestoreService = {
         !isBootstrappedAdmin &&
         (
           email === CANONICAL_DUCMINH_EMAIL ||
-          (pubData.role === 'ADMIN' && roleGrant?.role !== 'ADMIN' && fallbackProfile?.role === 'TEACHER')
+          (pubData.role === 'ADMIN' && roleGrant?.role !== 'ADMIN' && validFallback?.role === 'TEACHER')
         )
       ) {
         // Demote obsolete bootstrap admin records for ducminh1973@gmail.com to TEACHER
@@ -526,7 +578,7 @@ export const firestoreService = {
         }
       }
 
-      // 3. Ensure profiles_private/{uid} only if no canonical UUID profile is already serving this account
+      // 4. Ensure profiles_private/{uid} only if no canonical UUID profile is already serving this account
       if (!canonicalPubData && !privSnap.exists() && email) {
         await setDoc(privRef, {
           id: uid,
@@ -550,7 +602,7 @@ export const firestoreService = {
           ? roleGrant.department_ids
           : Array.isArray(pubData.department_ids) && pubData.department_ids.length > 0
           ? pubData.department_ids
-          : fallbackProfile?.department_ids || [];
+          : validFallback?.department_ids || [];
 
       const hydrated: Profile = enrichProfileMeta({
         id: canonicalProfileId || roleGrant?.profile_id || pubData.id || uid,

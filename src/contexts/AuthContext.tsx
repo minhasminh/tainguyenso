@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -44,6 +44,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLiveSupabase, setIsLiveSupabase] = useState<boolean>(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
+  const googleSignInInProgressRef = useRef<boolean>(false);
 
   // Helper to fetch user's full profile
   const fetchProfileForUser = useCallback(async (userId: string, email?: string): Promise<Profile | null> => {
@@ -141,7 +142,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // If matching by email
       const all = localStore.getProfiles({ id: userId, role: 'ADMIN', status: 'active' } as any);
       let matched = all.find((p) => email && p.email?.toLowerCase() === email.toLowerCase());
-      if (!matched && email && (email.toLowerCase() === 'ducminh1973@gmail.com' || email.toLowerCase().includes('ducminh'))) {
+      if (!matched && email && email.toLowerCase() === 'ducminh1973@gmail.com') {
         matched = all.find((p) => p.id === 'a5555555-5555-5555-5555-555555555555' || p.id === 'u5555555-5555-5555-5555-555555555555' || p.email?.toLowerCase() === 'ducminh1973@gmail.com');
       }
       if (matched) {
@@ -259,67 +260,90 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Listen to Firebase Auth state changes (Google Sign-In)
     const unsubscribeFirebase = onAuthStateChanged(auth, async (fbUser) => {
       if (!mounted) return;
-      setFirebaseUser(fbUser);
+      if (googleSignInInProgressRef.current) return;
+
       const fbEmail = getFirebaseUserEmail(fbUser);
       const isGoogle = Boolean(fbUser?.providerData?.some((p) => p?.providerId === 'google.com'));
-      const connected = Boolean(fbUser && !fbUser.isAnonymous && (fbUser.emailVerified || isGoogle || fbEmail));
-      setIsFirebaseConnected(connected);
+      const connected = Boolean(fbUser && !fbUser.isAnonymous && (fbUser.emailVerified || isGoogle) && fbEmail);
 
-      if (connected && fbUser) {
-        try {
-          const existingSchoolProfile = await fetchProfileForUser(fbUser.uid, fbEmail || undefined);
-          const ensured = await firestoreService.ensureFirebaseUserProfile(existingSchoolProfile);
-          if (mounted && ensured) {
-            const resolvedRole: UserRole =
-              ensured.role === 'ADMIN'
-                ? 'ADMIN'
-                : existingSchoolProfile?.role && existingSchoolProfile.role !== 'TEACHER'
-                ? existingSchoolProfile.role
-                : ensured.role;
-            const mergedProfile: Profile = {
-              ...(existingSchoolProfile || {}),
-              ...ensured,
-              role: resolvedRole,
-              email: ensured.email || fbEmail || existingSchoolProfile?.email || null,
-              department_id: ensured.department_id || existingSchoolProfile?.department_id || null,
-              department_ids:
-                ensured.department_ids && ensured.department_ids.length > 0
-                  ? ensured.department_ids
-                  : existingSchoolProfile?.department_ids || [],
-              subject_id: ensured.subject_id || existingSchoolProfile?.subject_id || null,
-              department: existingSchoolProfile?.department || ensured.department,
-              subject: existingSchoolProfile?.subject || ensured.subject,
-            };
-            setUser((prev) => prev || { id: mergedProfile.id, email: mergedProfile.email || fbEmail || undefined });
-            setSession((prev: any) => prev || { user: { id: mergedProfile.id, email: mergedProfile.email || fbEmail } });
-            setProfile((prev) => {
-              if (!prev) return mergedProfile;
-              if (
-                prev.email &&
-                mergedProfile.email &&
-                prev.email.toLowerCase() === mergedProfile.email.toLowerCase() &&
-                prev.role !== mergedProfile.role
-              ) {
-                return mergedProfile;
-              }
-              return prev;
-            });
-            setRole((prev) => {
-              if (!prev) return mergedProfile.role;
-              if (fbEmail === 'ducminh1973@gmail.com' && prev === 'ADMIN') return 'TEACHER';
-              if (fbEmail === 'minhld@hue.edu.vn' && prev !== 'ADMIN') return 'ADMIN';
-              return prev;
-            });
+      if (!connected || !fbUser || !fbEmail) {
+        setFirebaseUser(null);
+        setIsFirebaseConnected(false);
+        return;
+      }
 
-            // Auto-transfer previously created school accounts into Firebase Firestore once when admin connects
-            if (mergedProfile.role === 'ADMIN') {
-              firestoreService.syncLegacyProfilesToFirebase(mergedProfile).catch((e) =>
-                console.warn('[Firebase Auth] Background profile sync warning:', e)
-              );
-            }
+      try {
+        await ensureSupabaseConfigLoaded();
+        const existingSchoolProfile = await fetchProfileForUser(fbUser.uid, fbEmail);
+        const ensured = await firestoreService.ensureFirebaseUserProfile(existingSchoolProfile);
+
+        // Strictly reject unrecognized, deleted, locked, or inactive Google accounts
+        if (!ensured || ensured.status === 'locked' || ensured.status === 'inactive') {
+          await firebaseSignOut(auth).catch(() => {});
+          if (mounted) {
+            setFirebaseUser(null);
+            setIsFirebaseConnected(false);
           }
-        } catch (err) {
-          console.warn('[Firebase Auth] Profile bootstrap warning:', err);
+          return;
+        }
+
+        if (!mounted) return;
+
+        setFirebaseUser(fbUser);
+        setIsFirebaseConnected(true);
+
+        const resolvedRole: UserRole =
+          ensured.role === 'ADMIN'
+            ? 'ADMIN'
+            : existingSchoolProfile?.role && existingSchoolProfile.role !== 'TEACHER'
+            ? existingSchoolProfile.role
+            : ensured.role;
+        const mergedProfile: Profile = {
+          ...(existingSchoolProfile || {}),
+          ...ensured,
+          role: resolvedRole,
+          email: ensured.email || fbEmail || existingSchoolProfile?.email || null,
+          department_id: ensured.department_id || existingSchoolProfile?.department_id || null,
+          department_ids:
+            ensured.department_ids && ensured.department_ids.length > 0
+              ? ensured.department_ids
+              : existingSchoolProfile?.department_ids || [],
+          subject_id: ensured.subject_id || existingSchoolProfile?.subject_id || null,
+          department: existingSchoolProfile?.department || ensured.department,
+          subject: existingSchoolProfile?.subject || ensured.subject,
+        };
+        setUser((prev) => prev || { id: mergedProfile.id, email: mergedProfile.email || fbEmail || undefined });
+        setSession((prev: any) => prev || { user: { id: mergedProfile.id, email: mergedProfile.email || fbEmail } });
+        setProfile((prev) => {
+          if (!prev) return mergedProfile;
+          if (
+            prev.email &&
+            mergedProfile.email &&
+            prev.email.toLowerCase() === mergedProfile.email.toLowerCase() &&
+            prev.role !== mergedProfile.role
+          ) {
+            return mergedProfile;
+          }
+          return prev;
+        });
+        setRole((prev) => {
+          if (!prev) return mergedProfile.role;
+          if (fbEmail === 'ducminh1973@gmail.com' && prev === 'ADMIN') return 'TEACHER';
+          if (fbEmail === 'minhld@hue.edu.vn' && prev !== 'ADMIN') return 'ADMIN';
+          return prev;
+        });
+
+        // Auto-transfer previously created school accounts into Firebase Firestore once when admin connects
+        if (mergedProfile.role === 'ADMIN') {
+          firestoreService.syncLegacyProfilesToFirebase(mergedProfile).catch((e) =>
+            console.warn('[Firebase Auth] Background profile sync warning:', e)
+          );
+        }
+      } catch (err) {
+        console.warn('[Firebase Auth] Profile bootstrap warning:', err);
+        if (mounted) {
+          setFirebaseUser(null);
+          setIsFirebaseConnected(false);
         }
       }
     });
@@ -475,8 +499,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         let demoAcc = DEMO_ACCOUNTS.find((a) => a.email.toLowerCase() === trimmedEmail);
         let matched = allProfiles.find((p) => p.email?.toLowerCase() === trimmedEmail);
 
-        // Explicit fallback alias support for Thầy Vũ Đức Minh (ducminh1973@gmail.com / giaovien.tin@thcs.edu.vn)
-        if (!matched && !demoAcc && (trimmedEmail === 'ducminh1973@gmail.com' || trimmedEmail.includes('ducminh'))) {
+        // Exact canonical fallback for Lê Đức Minh (ducminh1973@gmail.com)
+        if (!matched && !demoAcc && trimmedEmail === 'ducminh1973@gmail.com') {
           matched = allProfiles.find((p) => p.id === 'a5555555-5555-5555-5555-555555555555' || p.id === 'u5555555-5555-5555-5555-555555555555' || p.email?.toLowerCase() === 'ducminh1973@gmail.com');
           demoAcc = DEMO_ACCOUNTS.find((a) => a.id === 'a5555555-5555-5555-5555-555555555555' || a.id === 'u5555555-5555-5555-5555-555555555555');
         }
@@ -530,63 +554,71 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [fetchProfileForUser]
   );
 
-  // Sign In with Google via Firebase Authentication
+  // Sign In with Google via Firebase Authentication (strictly allowlisted to admin-created accounts)
   const signInWithGoogle = useCallback(async () => {
     setLoading(true);
+    googleSignInInProgressRef.current = true;
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const fbUser = result.user;
       if (!fbUser || fbUser.isAnonymous) {
+        await firebaseSignOut(auth).catch(() => {});
         throw new Error('Không thể xác thực tài khoản Google. Vui lòng thử lại.');
       }
 
       const fbEmail = getFirebaseUserEmail(fbUser);
-      setFirebaseUser(fbUser);
-      setIsFirebaseConnected(true);
+      if (!fbEmail) {
+        await firebaseSignOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setIsFirebaseConnected(false);
+        throw new Error('Không thể đọc địa chỉ email từ tài khoản Google. Vui lòng thử lại.');
+      }
 
-      const matchedProfile = await fetchProfileForUser(fbUser.uid, fbEmail || undefined);
+      await ensureSupabaseConfigLoaded();
+      const matchedProfile = await fetchProfileForUser(fbUser.uid, fbEmail);
       const ensured = await firestoreService.ensureFirebaseUserProfile(matchedProfile);
 
+      // Strictly block any Google email not pre-created by an Admin
+      if (!ensured) {
+        await firebaseSignOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setIsFirebaseConnected(false);
+        throw new Error(
+          `Tài khoản Google (${fbEmail}) chưa được Quản trị viên tạo trong hệ thống. Chỉ những email do Quản trị viên cấp mới được phép đăng nhập.`
+        );
+      }
+
       const resolvedRole: UserRole =
-        ensured?.role === 'ADMIN'
+        ensured.role === 'ADMIN'
           ? 'ADMIN'
           : matchedProfile?.role && matchedProfile.role !== 'TEACHER'
           ? matchedProfile.role
-          : ensured?.role || matchedProfile?.role || 'TEACHER';
+          : ensured.role;
 
-      const finalProfile: Profile = ensured
-        ? {
-            ...(matchedProfile || {}),
-            ...ensured,
-            role: resolvedRole,
-            email: ensured.email || fbEmail || matchedProfile?.email || null,
-            department_id: ensured.department_id || matchedProfile?.department_id || null,
-            department_ids:
-              ensured.department_ids && ensured.department_ids.length > 0
-                ? ensured.department_ids
-                : matchedProfile?.department_ids || [],
-            subject_id: ensured.subject_id || matchedProfile?.subject_id || null,
-            department: matchedProfile?.department || ensured.department,
-            subject: matchedProfile?.subject || ensured.subject,
-          }
-        : matchedProfile || {
-            id: fbUser.uid,
-            full_name: fbUser.displayName || fbEmail || 'Giáo viên',
-            email: fbEmail || null,
-            avatar_url: fbUser.photoURL,
-            department_id: null,
-            department_ids: [],
-            subject_id: null,
-            role: 'TEACHER',
-            status: 'active',
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          };
+      const finalProfile: Profile = {
+        ...(matchedProfile || {}),
+        ...ensured,
+        role: resolvedRole,
+        email: ensured.email || fbEmail || matchedProfile?.email || null,
+        department_id: ensured.department_id || matchedProfile?.department_id || null,
+        department_ids:
+          ensured.department_ids && ensured.department_ids.length > 0
+            ? ensured.department_ids
+            : matchedProfile?.department_ids || [],
+        subject_id: ensured.subject_id || matchedProfile?.subject_id || null,
+        department: matchedProfile?.department || ensured.department,
+        subject: matchedProfile?.subject || ensured.subject,
+      };
 
       if (finalProfile.status === 'locked' || finalProfile.status === 'inactive') {
         await firebaseSignOut(auth).catch(() => {});
-        throw new Error('Tài khoản của bạn đã bị khóa hoặc chưa kích hoạt. Vui lòng liên hệ Ban Giám hiệu.');
+        setFirebaseUser(null);
+        setIsFirebaseConnected(false);
+        throw new Error('Tài khoản của bạn đã bị khóa hoặc chưa kích hoạt. Vui lòng liên hệ Ban Giám hiệu / Quản trị viên.');
       }
+
+      setFirebaseUser(fbUser);
+      setIsFirebaseConnected(true);
 
       if (finalProfile.role === 'ADMIN') {
         firestoreService.syncLegacyProfilesToFirebase(finalProfile).catch((e) =>
@@ -624,6 +656,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       throw err;
     } finally {
+      googleSignInInProgressRef.current = false;
       setLoading(false);
     }
   }, [fetchProfileForUser]);
