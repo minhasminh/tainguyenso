@@ -20,11 +20,11 @@ export function AuthLayout({
         <div className="flex flex-col items-center text-center mb-8">
           <img
             src="/assets/aistudio/Logo_TH-THCS_NDA_83dbe655.png"
-            alt="Logo Trường TH và THCS Nguyễn Đình Anh"
+            alt="Logo Trường TH&THCS Nguyễn Đình Anh"
             className="w-20 h-20 object-contain mb-3 drop-shadow-xs select-none"
           />
           <p className="text-xs font-medium text-slate-500 tracking-tight">
-            Trường TH và THCS Nguyễn Đình Anh
+            Trường TH&amp;THCS Nguyễn Đình Anh
           </p>
           <h1 className="mt-1 text-xl font-semibold text-slate-900 tracking-tight [text-wrap:balance]">
             Quản lý Tài nguyên số Giáo viên
@@ -46,11 +46,6 @@ export function AuthLayout({
 
           {children}
         </div>
-
-        {/* Minimal footer */}
-        <p className="mt-8 text-center text-xs text-slate-400">
-          Trường TH và THCS Nguyễn Đình Anh
-        </p>
       </div>
     </div>
   );
