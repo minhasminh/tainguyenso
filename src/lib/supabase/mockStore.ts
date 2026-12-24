@@ -1390,8 +1390,59 @@ export class MockDatabaseStore {
 
   public syncAllProfilesFromLive(liveProfiles: Profile[]): void {
     if (!Array.isArray(liveProfiles) || liveProfiles.length === 0) return;
-    for (const p of liveProfiles) {
-      this.syncProfileFromLive(p);
+
+    const existingById = new Map<string, Profile>();
+    const existingByEmail = new Map<string, Profile>();
+    for (const prev of this.profiles) {
+      if (prev.id) existingById.set(prev.id, prev);
+      const em = (prev.email || '').trim().toLowerCase();
+      if (em) existingByEmail.set(em, prev);
+    }
+
+    const dedupedLive: Profile[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const liveProfile of liveProfiles) {
+      if (!liveProfile || !liveProfile.id) continue;
+      const liveEmail = (liveProfile.email || '').trim().toLowerCase();
+      if (
+        liveEmail.includes('deleted.local') ||
+        (liveProfile.status as string) === 'deleted' ||
+        (liveProfile.full_name || '').startsWith('[Đã xóa]')
+      ) {
+        continue;
+      }
+
+      const dedupeKey = liveEmail || liveProfile.id;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const prev = existingById.get(liveProfile.id) || (liveEmail ? existingByEmail.get(liveEmail) : undefined);
+      const resolvedDeptIds =
+        Array.isArray(liveProfile.department_ids) && liveProfile.department_ids.length > 0
+          ? liveProfile.department_ids
+          : prev?.department_ids && prev.department_ids.length > 0
+          ? prev.department_ids
+          : getUserDepartmentIds(liveProfile);
+
+      dedupedLive.push({
+        ...(prev || {}),
+        ...liveProfile,
+        department_ids: resolvedDeptIds,
+        status: liveProfile.status || 'active',
+        role: liveProfile.role || 'TEACHER',
+      });
+
+      const pwd = (liveProfile as any).password || this.userPasswords[liveProfile.id] || (liveEmail ? this.userPasswords[liveEmail] : undefined) || 'Giaovien@123';
+      this.userPasswords[liveProfile.id] = pwd;
+      if (liveEmail) {
+        this.userPasswords[liveEmail] = pwd;
+      }
+    }
+
+    if (dedupedLive.length > 0) {
+      this.profiles = dedupedLive;
+      this.saveToStorage();
     }
   }
 

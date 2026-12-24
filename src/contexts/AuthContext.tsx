@@ -5,7 +5,7 @@ import {
   signOut as firebaseSignOut,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { auth, googleProvider, getFirebaseUserEmail } from '../lib/firebase/client';
+import { auth, googleProvider, getFirebaseUserEmail, BOOTSTRAPPED_ADMIN_EMAIL } from '../lib/firebase/client';
 import { firestoreService } from '../lib/firebase/firestoreService';
 import { getSupabaseClient, getSupabaseCredentials, ensureSupabaseConfigLoaded } from '../lib/supabase/client';
 import { DEMO_ACCOUNTS, MockDatabaseStore } from '../lib/supabase/mockStore';
@@ -34,6 +34,31 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 const LOCAL_SESSION_KEY = 'school_resource_auth_session';
+
+const EXCLUDED_AUTH_EMAILS = new Set([
+  'sunggv@gmail.com',
+  'phonglinh1978@gmail.com',
+  'topho.toan@thcs.edu.vn',
+  'giaovien.toan@thcs.edu.vn',
+  'giaovien.khoa@thcs.edu.vn',
+  'totruong.van@thcs.edu.vn',
+  'giaovien.van@thcs.edu.vn',
+]);
+
+function isDeletedOrExcludedAuthProfile(p: any): boolean {
+  if (!p) return true;
+  const email = String(p.email || '').trim().toLowerCase();
+  if (email && (EXCLUDED_AUTH_EMAILS.has(email) || email.includes('deleted.local'))) {
+    return true;
+  }
+  if (String(p.status || '').toLowerCase() === 'deleted') return true;
+  if (String(p.full_name || '').startsWith('[Đã xóa]')) return true;
+  return false;
+}
+
+function escapeIlikePattern(value: string): string {
+  return value.replace(/[%_\\]/g, '\\$&');
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -156,6 +181,88 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  // Strict authoritative lookup for Google Sign-In: ONLY live Supabase `profiles` or `/api/users`
+  // NEVER falls back to browser localStorage (`MockDatabaseStore`) or hardcoded demo accounts.
+  const fetchAdminCreatedProfileByEmail = useCallback(
+    async (email: string): Promise<{ profile: Profile | null; verifiedWithDatabase: boolean }> => {
+      const normalizedEmail = (email || '').trim().toLowerCase();
+      if (!normalizedEmail || EXCLUDED_AUTH_EMAILS.has(normalizedEmail) || normalizedEmail.includes('deleted.local')) {
+        return { profile: null, verifiedWithDatabase: true };
+      }
+
+      let verifiedWithDatabase = false;
+
+      // 1. Direct live Supabase `profiles` lookup (exact lowercase match, wildcard-escaped)
+      const client = getSupabaseClient();
+      if (client) {
+        try {
+          const { data, error } = await client
+            .from('profiles')
+            .select(`
+              id,
+              full_name,
+              email,
+              avatar_url,
+              department_id,
+              subject_id,
+              role,
+              status,
+              password,
+              created_at,
+              updated_at,
+              department:departments!profiles_department_id_fkey(id, name, description),
+              subject:subjects!profiles_subject_id_fkey(id, name, code)
+            `)
+            .ilike('email', escapeIlikePattern(normalizedEmail))
+            .limit(10);
+
+          if (!error && Array.isArray(data)) {
+            verifiedWithDatabase = true;
+            const exact = data.find(
+              (row: any) =>
+                String(row?.email || '').trim().toLowerCase() === normalizedEmail &&
+                !isDeletedOrExcludedAuthProfile(row)
+            );
+            if (exact) {
+              const deptIds = getUserDepartmentIds(exact as any);
+              return { profile: { ...(exact as any), department_ids: deptIds }, verifiedWithDatabase: true };
+            }
+            return { profile: null, verifiedWithDatabase: true };
+          }
+        } catch (err) {
+          console.warn('[Auth] Live Supabase email allowlist check failed:', err);
+        }
+      }
+
+      // 2. Fallback to live backend `/api/users` (queries live Supabase)
+      try {
+        const res = await fetch('/api/users', { cache: 'no-store' });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const json = await res.json();
+          if (json.success && Array.isArray(json.data)) {
+            verifiedWithDatabase = true;
+            const found = json.data.find(
+              (p: any) =>
+                String(p?.email || '').trim().toLowerCase() === normalizedEmail &&
+                !isDeletedOrExcludedAuthProfile(p)
+            );
+            if (found) {
+              const deptIds = getUserDepartmentIds(found);
+              return { profile: { ...found, department_ids: deptIds }, verifiedWithDatabase: true };
+            }
+            return { profile: null, verifiedWithDatabase: true };
+          }
+        }
+      } catch {
+        // Static hosting (e.g. Apache/cPanel dist/) may not expose /api/users
+      }
+
+      return { profile: null, verifiedWithDatabase };
+    },
+    []
+  );
+
   // Initialize session on mount
   useEffect(() => {
     let mounted = true;
@@ -233,20 +340,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Check stored local session
+      // Check stored local session (verify against live database so deleted/unauthorized cached sessions cannot persist)
       if (typeof window !== 'undefined') {
         const stored = localStorage.getItem(LOCAL_SESSION_KEY);
         if (stored) {
           try {
             const parsed = JSON.parse(stored);
-            const userProfile = await fetchProfileForUser(parsed.id, parsed.email);
-            if (mounted && userProfile) {
+            const parsedEmail = String(parsed?.email || '').trim().toLowerCase();
+            let userProfile: Profile | null = null;
+            if (parsedEmail) {
+              const { profile: liveProfile, verifiedWithDatabase } =
+                await fetchAdminCreatedProfileByEmail(parsedEmail);
+              if (verifiedWithDatabase) {
+                userProfile = liveProfile;
+              } else {
+                userProfile = await fetchProfileForUser(parsed.id, parsedEmail);
+              }
+            } else {
+              userProfile = await fetchProfileForUser(parsed.id, parsed.email);
+            }
+
+            if (
+              mounted &&
+              userProfile &&
+              userProfile.status !== 'locked' &&
+              userProfile.status !== 'inactive'
+            ) {
               setUser({ id: userProfile.id, email: userProfile.email || undefined });
               setSession({ user: { id: userProfile.id, email: userProfile.email } });
               setProfile(userProfile);
               setRole(userProfile.role);
+            } else {
+              localStorage.removeItem(LOCAL_SESSION_KEY);
             }
-          } catch (e) {
+          } catch {
             localStorage.removeItem(LOCAL_SESSION_KEY);
           }
         }
@@ -274,8 +401,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       try {
         await ensureSupabaseConfigLoaded();
-        const existingSchoolProfile = await fetchProfileForUser(fbUser.uid, fbEmail);
-        const ensured = await firestoreService.ensureFirebaseUserProfile(existingSchoolProfile);
+        const { profile: existingSchoolProfile, verifiedWithDatabase } =
+          await fetchAdminCreatedProfileByEmail(fbEmail);
+        const isBootstrappedAdmin = fbEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+
+        // If live school DB confirms this email does NOT exist (not created by Admin), reject immediately
+        if (verifiedWithDatabase && !existingSchoolProfile && !isBootstrappedAdmin) {
+          await firebaseSignOut(auth).catch(() => {});
+          if (typeof window !== 'undefined') {
+            try {
+              const storedRaw = localStorage.getItem(LOCAL_SESSION_KEY);
+              if (storedRaw) {
+                const storedParsed = JSON.parse(storedRaw);
+                if (String(storedParsed?.email || '').trim().toLowerCase() === fbEmail) {
+                  localStorage.removeItem(LOCAL_SESSION_KEY);
+                }
+              }
+            } catch {
+              localStorage.removeItem(LOCAL_SESSION_KEY);
+            }
+          }
+          if (mounted) {
+            setFirebaseUser(null);
+            setIsFirebaseConnected(false);
+            setUser((prev) => (prev?.email?.toLowerCase() === fbEmail ? null : prev));
+            setSession((prev: any) =>
+              prev?.user?.email?.toLowerCase() === fbEmail ? null : prev
+            );
+            setProfile((prev) => (prev?.email?.toLowerCase() === fbEmail ? null : prev));
+            setRole((prev) => (prev ? prev : null));
+          }
+          return;
+        }
+
+        const ensured = await firestoreService.ensureFirebaseUserProfile(existingSchoolProfile, {
+          verifiedSchoolDbMissing: verifiedWithDatabase && !existingSchoolProfile,
+        });
 
         // Strictly reject unrecognized, deleted, locked, or inactive Google accounts
         if (!ensured || ensured.status === 'locked' || ensured.status === 'inactive') {
@@ -283,6 +444,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (mounted) {
             setFirebaseUser(null);
             setIsFirebaseConnected(false);
+            setUser((prev) => (prev?.email?.toLowerCase() === fbEmail ? null : prev));
+            setSession((prev: any) =>
+              prev?.user?.email?.toLowerCase() === fbEmail ? null : prev
+            );
+            setProfile((prev) => (prev?.email?.toLowerCase() === fbEmail ? null : prev));
           }
           return;
         }
@@ -352,7 +518,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       mounted = false;
       unsubscribeFirebase();
     };
-  }, [fetchProfileForUser]);
+  }, [fetchProfileForUser, fetchAdminCreatedProfileByEmail]);
 
   // Sign In function
   const signIn = useCallback(
@@ -575,8 +741,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       await ensureSupabaseConfigLoaded();
-      const matchedProfile = await fetchProfileForUser(fbUser.uid, fbEmail);
-      const ensured = await firestoreService.ensureFirebaseUserProfile(matchedProfile);
+      const { profile: matchedProfile, verifiedWithDatabase } =
+        await fetchAdminCreatedProfileByEmail(fbEmail);
+      const isBootstrappedAdmin = fbEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+
+      // Hard reject immediately if live school DB confirms this Google email was NOT created by Admin
+      if (verifiedWithDatabase && !matchedProfile && !isBootstrappedAdmin) {
+        await firebaseSignOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setIsFirebaseConnected(false);
+        if (typeof window !== 'undefined') {
+          try {
+            const storedRaw = localStorage.getItem(LOCAL_SESSION_KEY);
+            if (storedRaw) {
+              const storedParsed = JSON.parse(storedRaw);
+              if (String(storedParsed?.email || '').trim().toLowerCase() === fbEmail) {
+                localStorage.removeItem(LOCAL_SESSION_KEY);
+              }
+            }
+          } catch {
+            localStorage.removeItem(LOCAL_SESSION_KEY);
+          }
+        }
+        throw new Error(
+          `Tài khoản Google (${fbEmail}) chưa được Quản trị viên tạo trong hệ thống. Chỉ những email do Quản trị viên cấp mới được phép đăng nhập.`
+        );
+      }
+
+      if (matchedProfile && (matchedProfile.status === 'locked' || matchedProfile.status === 'inactive')) {
+        await firebaseSignOut(auth).catch(() => {});
+        setFirebaseUser(null);
+        setIsFirebaseConnected(false);
+        throw new Error('Tài khoản của bạn đã bị khóa hoặc chưa kích hoạt. Vui lòng liên hệ Ban Giám hiệu / Quản trị viên.');
+      }
+
+      const ensured = await firestoreService.ensureFirebaseUserProfile(matchedProfile, {
+        verifiedSchoolDbMissing: verifiedWithDatabase && !matchedProfile,
+      });
 
       // Strictly block any Google email not pre-created by an Admin
       if (!ensured) {
@@ -659,7 +860,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       googleSignInInProgressRef.current = false;
       setLoading(false);
     }
-  }, [fetchProfileForUser]);
+  }, [fetchAdminCreatedProfileByEmail]);
 
   // Sign out function
   const signOut = useCallback(async () => {

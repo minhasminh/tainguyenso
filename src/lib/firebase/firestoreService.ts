@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   setDoc,
   updateDoc,
@@ -356,13 +357,24 @@ export const firestoreService = {
   // =========================================================================
   // AUTH PROFILE BOOTSTRAP & PROFILES (SPLIT PUBLIC / PRIVATE)
   // =========================================================================
-  async ensureFirebaseUserProfile(fallbackProfile?: Profile | null): Promise<Profile | null> {
+  async ensureFirebaseUserProfile(
+    fallbackProfile?: Profile | null,
+    options?: { verifiedSchoolDbMissing?: boolean }
+  ): Promise<Profile | null> {
     const currentUser = auth.currentUser;
     if (!currentUser || !isFirebaseAuthenticated()) return null;
 
     const uid = sanitizeFirestoreId(currentUser.uid);
     const email = getFirebaseUserEmail(currentUser);
     if (!email || isExcludedLegacyAccount({ email })) {
+      return null;
+    }
+
+    const isBootstrappedAdmin = email === BOOTSTRAPPED_ADMIN_EMAIL;
+
+    // If the authoritative school database (Supabase) explicitly confirmed this email
+    // does NOT exist as an admin-created account, reject immediately (ignore any stale Firestore docs).
+    if (options?.verifiedSchoolDbMissing && !isBootstrappedAdmin) {
       return null;
     }
 
@@ -373,21 +385,31 @@ export const firestoreService = {
         ? fallbackProfile
         : null;
 
-    const isBootstrappedAdmin = email === BOOTSTRAPPED_ADMIN_EMAIL;
     const nowIso = new Date().toISOString();
 
     try {
-      // 1. Check admin-issued role_grants/{email} FIRST to enforce strict allowlist
+      // 1. Check admin-issued role_grants/{email} directly from server to prevent stale offline cache bypasses
       const emailKey = isValidEmailDocId(email);
       let roleGrant: any = null;
       if (emailKey) {
+        const grantRef = doc(db, 'role_grants', emailKey);
         try {
-          const grantSnap = await getDoc(doc(db, 'role_grants', emailKey));
+          const grantSnap = await getDocFromServer(grantRef);
           if (grantSnap.exists()) {
             roleGrant = grantSnap.data();
           }
-        } catch {
-          // Non-fatal if grant doesn't exist
+        } catch (err: any) {
+          const msg = String(err?.message || '').toLowerCase();
+          if (err?.code === 'unavailable' || msg.includes('offline')) {
+            try {
+              const cachedSnap = await getDoc(grantRef);
+              if (cachedSnap.exists()) {
+                roleGrant = cachedSnap.data();
+              }
+            } catch {
+              // Non-fatal
+            }
+          }
         }
       }
 
@@ -1047,7 +1069,7 @@ export const firestoreService = {
           const syncFlag = await this.getSystemSetting('profiles_sync_status');
           if (
             syncFlag &&
-            syncFlag.version >= 2 &&
+            syncFlag.version >= 3 &&
             typeof syncFlag.syncedCount === 'number' &&
             syncFlag.syncedCount >= legacyProfiles.length
           ) {
@@ -1236,10 +1258,39 @@ export const firestoreService = {
         await batch.commit();
       }
 
+      // Prune orphan Firestore role_grants & self-registered non-admin profiles not present in live school DB
+      const allowedEmails = new Set<string>([BOOTSTRAPPED_ADMIN_EMAIL]);
+      const allowedProfileIds = new Set<string>();
+      for (const p of legacyProfiles) {
+        if (p.id) allowedProfileIds.add(sanitizeFirestoreId(p.id));
+        const em = isValidEmailDocId(p.email);
+        if (em) allowedEmails.add(em);
+      }
+
+      const orphanDeletes: Array<Promise<any>> = [];
+      if (grantSnap) {
+        grantSnap.forEach((d) => {
+          const emailId = d.id.trim().toLowerCase();
+          if (!allowedEmails.has(emailId)) {
+            orphanDeletes.push(deleteDoc(doc(db, 'role_grants', d.id)).catch(() => {}));
+          }
+        });
+      }
+      privSnap.forEach((d) => {
+        const emailId = String(d.data()?.email || '').trim().toLowerCase();
+        if (emailId && !allowedEmails.has(emailId) && !allowedProfileIds.has(d.id)) {
+          orphanDeletes.push(deleteDoc(doc(db, 'profiles_private', d.id)).catch(() => {}));
+          orphanDeletes.push(deleteDoc(doc(db, 'profiles_public', d.id)).catch(() => {}));
+        }
+      });
+      if (orphanDeletes.length > 0) {
+        await Promise.allSettled(orphanDeletes);
+      }
+
       await this.setSystemSetting(
         'profiles_sync_status',
         {
-          version: 2,
+          version: 3,
           syncedCount: legacyProfiles.length,
           created,
           updated,

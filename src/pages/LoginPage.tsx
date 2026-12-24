@@ -64,8 +64,7 @@ export function LoginPage() {
 
   return (
     <AuthLayout
-      title="Đăng nhập"
-      subtitle="Sử dụng email nhà trường hoặc tài khoản Google để tiếp tục."
+      title="Email hoặc tên đăng nhập"
     >
       {errorMessage && (
         <div
@@ -208,9 +207,6 @@ export function LoginPage() {
               </>
             )}
           </button>
-          <p className="text-center text-xs text-slate-500">
-            Chỉ áp dụng cho email đã được Quản trị viên tạo tài khoản trong hệ thống.
-          </p>
         </div>
       </div>
     </AuthLayout>

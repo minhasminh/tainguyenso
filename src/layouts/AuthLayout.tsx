@@ -1,5 +1,4 @@
 import React from 'react';
-import { School } from 'lucide-react';
 
 interface AuthLayoutProps {
   children: React.ReactNode;
@@ -19,9 +18,11 @@ export function AuthLayout({
       <div className={`w-full mx-auto ${maxWidth}`}>
         {/* School brand lockup */}
         <div className="flex flex-col items-center text-center mb-8">
-          <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center mb-4">
-            <School className="w-6 h-6" />
-          </div>
+          <img
+            src="/assets/aistudio/Logo_TH-THCS_NDA_83dbe655.png"
+            alt="Logo Trường TH và THCS Nguyễn Đình Anh"
+            className="w-20 h-20 object-contain mb-3 drop-shadow-xs select-none"
+          />
           <p className="text-xs font-medium text-slate-500 tracking-tight">
             Trường TH và THCS Nguyễn Đình Anh
           </p>
