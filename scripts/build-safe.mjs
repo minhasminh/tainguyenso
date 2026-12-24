@@ -1,63 +1,37 @@
-import { spawnSync } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+// Cap ALL native Rust (Rolldown Tokio + Rayon, Tailwind Oxide Rayon), Go, OpenMP,
+// and libuv thread pools BEFORE dynamically importing Vite or loading any native
+// `.node` bindings. This prevents `Os { code: 11, kind: WouldBlock }` panics on
+// CloudLinux / cPanel / low-nproc hosting containers where host CPU count exceeds
+// the container's allowed thread limit.
+process.env.ROLLDOWN_WORKER_THREADS = process.env.ROLLDOWN_WORKER_THREADS || '1';
+process.env.ROLLDOWN_MAX_BLOCKING_THREADS = process.env.ROLLDOWN_MAX_BLOCKING_THREADS || '2';
+process.env.RAYON_NUM_THREADS = process.env.RAYON_NUM_THREADS || '1';
+process.env.RAYON_RS_NUM_CPUS = process.env.RAYON_RS_NUM_CPUS || '1';
+process.env.TOKIO_WORKER_THREADS = process.env.TOKIO_WORKER_THREADS || '1';
+process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '1';
+process.env.GOMAXPROCS = process.env.GOMAXPROCS || '1';
+process.env.OMP_NUM_THREADS = process.env.OMP_NUM_THREADS || '1';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
-// Cap native Rust (Rayon / Tokio), Go, and libuv thread pools so `npm run build`
-// succeeds reliably on shared hosting / CloudLinux / cPanel / low-nproc containers
-// where spawning host-CPU-count threads hits EAGAIN (Os { code: 11, WouldBlock }).
-const buildEnv = {
-  ...process.env,
-  RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS || '1',
-  TOKIO_WORKER_THREADS: process.env.TOKIO_WORKER_THREADS || '1',
-  UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '2',
-  GOMAXPROCS: process.env.GOMAXPROCS || '1',
-  OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || '1',
-};
+async function main() {
+  // Run Vite build directly in-process (avoiding extra child Node.js processes and threads)
+  const { build } = await import('vite');
+  await build({
+    root: rootDir,
+    mode: 'production',
+  });
 
-const viteBin = path.resolve(rootDir, 'node_modules', 'vite', 'bin', 'vite.js');
-const verifyScript = path.resolve(__dirname, 'verify-build.mjs');
+  // Run post-build verification in-process as well
+  await import('./verify-build.mjs');
+}
 
-const viteResult = spawnSync(
-  process.execPath,
-  ['--v8-pool-size=1', viteBin, 'build'],
-  {
-    cwd: rootDir,
-    env: buildEnv,
-    stdio: 'inherit',
-  }
-);
-
-if (viteResult.error) {
-  console.error('Failed to run vite build:', viteResult.error);
+main().catch((err) => {
+  console.error('Production build failed:', err);
   process.exit(1);
-}
-
-if (typeof viteResult.status === 'number' && viteResult.status !== 0) {
-  process.exit(viteResult.status);
-}
-
-if (viteResult.signal) {
-  console.error(`vite build terminated by signal ${viteResult.signal}`);
-  process.exit(1);
-}
-
-const verifyResult = spawnSync(
-  process.execPath,
-  ['--v8-pool-size=1', verifyScript],
-  {
-    cwd: rootDir,
-    env: buildEnv,
-    stdio: 'inherit',
-  }
-);
-
-if (verifyResult.error) {
-  console.error('Failed to run verify-build:', verifyResult.error);
-  process.exit(1);
-}
-
-process.exit(verifyResult.status ?? 0);
+});
